@@ -1,4 +1,4 @@
-export type ModelProfile = "deep-seek" | "llama2" | "default";
+export type ModelProfile = "deep-seek" | "llama2" | "default" | "gemma4";
 
 export interface ModelTokenBudget {
   name: string;
@@ -22,7 +22,16 @@ export const MODEL_PROFILES: Record<ModelProfile, ModelTokenBudget> = {
     contextLimit: 16000,
     recommendedMaxContent: 8000,
   },
+  "gemma4": {
+    name: "Gemma 4 (128k context)",
+    contextLimit: 131072,
+    recommendedMaxContent: 8000,  // conservative for reasoning quality
+  },
 };
+
+/** Chunk size for page analysis: 8K tokens ≈ 32K chars */
+export const ANALYSIS_CHUNK_TOKENS = 8000;
+export const ANALYSIS_CHUNK_CHARS = ANALYSIS_CHUNK_TOKENS * 4;
 
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);

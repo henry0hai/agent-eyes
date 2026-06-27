@@ -2,6 +2,7 @@ node_modules/
 dist/
 .playwright/
 test-screenshots/
+debug-screenshots/
 
 # environment files
 .env
@@ -16,3 +17,6 @@ test-screenshots/
 .agent-eye/
 profiles/
 playwright/.auth/
+
+# Agent learned skills (keep local, commit carefully)
+agent-skills/*.json

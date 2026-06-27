@@ -30,10 +30,6 @@ const REALISTIC_HEADERS = {
   "DNT": "1",
   "Connection": "keep-alive",
   "Upgrade-Insecure-Requests": "1",
-  "Sec-Fetch-Dest": "document",
-  "Sec-Fetch-Mode": "navigate",
-  "Sec-Fetch-Site": "none",
-  "Sec-Fetch-User": "?1",
   "Cache-Control": "max-age=0",
 };
 
@@ -149,10 +145,20 @@ export class SessionManager {
 
     const page = await this.ensurePage(mode, profile);
     const startedAt = Date.now();
-    const response = await page.goto(options.url, {
-      timeout: timeoutMs,
-      waitUntil: waitFor,
-    });
+    let response;
+    try {
+      response = await page.goto(options.url, {
+        timeout: timeoutMs,
+        waitUntil: waitFor,
+      });
+    } catch (error: any) {
+      const msg = error?.message || String(error);
+      if (msg.includes("timeout") || msg.includes("Timeout")) {
+        console.log(`ℹ️ Navigation timed out after ${timeoutMs}ms waiting for '${waitFor}', but continuing as page is active.`);
+      } else {
+        throw error;
+      }
+    }
 
     const result: NavigateResult = {
       mode,
@@ -277,7 +283,6 @@ export class SessionManager {
         "--disable-dev-shm-usage",
         // Additional anti-detection flags
         "--disable-blink-features=AutomationControlled",
-        "--disable-web-resources",
         "--no-default-browser-check",
       ],
       // Set default headers for all requests

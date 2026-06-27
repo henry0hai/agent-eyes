@@ -7,6 +7,10 @@ export interface OptimizeDomInput {
   html: string;
   format: "simplified-html" | "markdown";
   maxChars: number;
+  /** Extra selectors to remove (from skill cache — ads, navs, widgets specific to this domain) */
+  additionalRemoveSelectors?: string[];
+  /** If set, only content matching these selectors is kept (surgical extraction) */
+  onlySelectors?: string[];
 }
 
 const turndown = new TurndownService({
@@ -22,6 +26,17 @@ const REMOVED_SELECTORS = [
   "template",
   "iframe",
   "canvas",
+  ".time-now",
+  ".weather-day",
+  ".weather-box",
+  "footer",
+  "[role='contentinfo']",
+  ".footer-vne",
+  ".vne-footer",
+  ".ads",
+  ".adv",
+  ".ad-container",
+  ".banner",
 ];
 
 const HIDDEN_SELECTORS = [
@@ -62,8 +77,37 @@ const ALLOWED_ATTRIBUTES = new Set([
 export function optimizeDom(input: OptimizeDomInput): OptimizedContent {
   const $ = load(input.html);
 
+  // Preserve title and prepend it to body, then strip head, meta, and link elements
+  const titleText = $("title").text().trim();
+  $("head").remove();
+  $("meta").remove();
+  $("link").remove();
+  if (titleText) {
+    $("body").prepend(`<h1 data-agent-eye-title="true">Page Title: ${titleText}</h1>`);
+  }
+
   for (const selector of REMOVED_SELECTORS) {
     $(selector).remove();
+  }
+
+  // Apply domain-specific noise selectors from skill cache
+  for (const selector of (input.additionalRemoveSelectors ?? [])) {
+    try { $(selector).remove(); } catch { /* ignore invalid selectors */ }
+  }
+
+  // If onlySelectors set, keep only matching sections (surgical extraction)
+  if (input.onlySelectors && input.onlySelectors.length > 0) {
+    const kept: string[] = [];
+    for (const selector of input.onlySelectors) {
+      try {
+        $(selector).each((_, el) => {
+          kept.push($.html(el));
+        });
+      } catch { /* ignore invalid selectors */ }
+    }
+    if (kept.length > 0) {
+      $("body").html(kept.join("\n"));
+    }
   }
 
   for (const selector of HIDDEN_SELECTORS) {

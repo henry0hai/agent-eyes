@@ -7,6 +7,9 @@ import { registerBrowserInteractTool } from "./tools/browser-interact.js";
 import { registerBrowserScreenshotTool } from "./tools/browser-screenshot.js";
 import { registerBrowserEvaluateJsTool } from "./tools/browser-evaluate-js.js";
 import { registerAiOrchestratorTool } from "./tools/ai-orchestrator.js";
+import { registerBrowserAnalyzePageTool } from "./tools/browser-analyze-page.js";
+import { registerBrowserExtractSectionTool } from "./tools/browser-extract-section.js";
+import { registerBrowserOcrChunkTool } from "./tools/browser-ocr-chunk.js";
 
 export function createServer(sessionManager: SessionManager): McpServer {
   const server = new McpServer({
@@ -21,6 +24,10 @@ export function createServer(sessionManager: SessionManager): McpServer {
   registerBrowserScreenshotTool(server, sessionManager);
   registerBrowserEvaluateJsTool(server, sessionManager);
   registerAiOrchestratorTool(server, sessionManager);
+  registerBrowserAnalyzePageTool(server, sessionManager);
+  registerBrowserExtractSectionTool(server, sessionManager);
+  registerBrowserOcrChunkTool(server, sessionManager);
 
   return server;
 }
+

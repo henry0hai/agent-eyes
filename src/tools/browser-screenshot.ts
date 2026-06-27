@@ -82,6 +82,30 @@ export function registerBrowserScreenshotTool(server: McpServer, sessionManager:
         // Wait for page content to be ready before screenshotting
         await waitForPageReady(page, page.url(), args.waitForSelector, args.waitTimeoutMs);
         
+        // Force load lazy-loaded images by swapping data-src attributes
+        try {
+          await page.evaluate(() => {
+            document.querySelectorAll('img').forEach(img => {
+              const realSrc = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy-src') || img.getAttribute('data-srcset');
+              if (realSrc) {
+                img.src = realSrc;
+                img.removeAttribute('data-src');
+                img.removeAttribute('data-original');
+                img.removeAttribute('data-lazy-src');
+                img.removeAttribute('data-srcset');
+              }
+              // Force visibility of lazy loaded images
+              if (img.style.opacity === '0' || window.getComputedStyle(img).opacity === '0') {
+                img.style.opacity = '1';
+              }
+            });
+          });
+          // Give browser a short window to download and paint the images
+          await page.waitForTimeout(500);
+        } catch (e) {
+          // Ignore errors
+        }
+        
         const imageBuffer = await page.screenshot({
           fullPage: args.fullPage,
           type: args.type,
