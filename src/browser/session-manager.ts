@@ -100,8 +100,13 @@ export class SessionManager {
       await fs.mkdir(path.dirname(cookiePath), { recursive: true });
       await fs.writeFile(cookiePath, JSON.stringify(cookies, null, 2));
       console.log(`💾 Saved ${cookies.length} cookies for profile '${profile}'`);
-    } catch (error) {
-      console.warn("Failed to save cookies:", error);
+    } catch (error: any) {
+      const msg = error?.message || String(error);
+      if (msg.includes("closed") || msg.includes("not supported") || msg.includes("Protocol error")) {
+        console.log(`ℹ️ Browser closed before cookies could be saved for profile '${profile}'.`);
+      } else {
+        console.warn(`⚠️ Failed to save cookies for profile '${profile}':`, error);
+      }
     }
   }
 
@@ -178,14 +183,20 @@ export class SessionManager {
     for (const [profile, context] of this.persistentContexts.entries()) {
       try {
         await this.saveCookies(profile);
-      } catch (error) {
-        console.warn(`Failed to save cookies for profile '${profile}':`, error);
+      } catch (error: any) {
+        const msg = error?.message || String(error);
+        if (!msg.includes("closed") && !msg.includes("not supported")) {
+          console.warn(`Failed to save cookies for profile '${profile}':`, error);
+        }
       }
 
       try {
         await context.close();
-      } catch (error) {
-        console.warn(`Failed to close context for profile '${profile}':`, error);
+      } catch (error: any) {
+        const msg = error?.message || String(error);
+        if (!msg.includes("closed") && !msg.includes("not supported")) {
+          console.warn(`Failed to close context for profile '${profile}':`, error);
+        }
       }
     }
 
@@ -225,10 +236,35 @@ export class SessionManager {
     return context.newPage();
   }
 
+  private touchProfile(profile: string, context: BrowserContext): void {
+    this.persistentContexts.delete(profile);
+    this.persistentContexts.set(profile, context);
+  }
+
   private async ensurePersistentContext(profile: string): Promise<BrowserContext> {
     const existing = this.persistentContexts.get(profile);
     if (existing) {
+      this.touchProfile(profile, existing);
       return existing;
+    }
+
+    const alert = checkMemoryHealth();
+    if (alert && this.persistentContexts.size > 0) {
+      // Gracefully close oldest inactive session context
+      const oldestProfile = this.persistentContexts.keys().next().value;
+      if (oldestProfile && oldestProfile !== profile) {
+        console.log(`🧹 Memory pressure warning: Closing oldest idle profile '${oldestProfile}'`);
+        const oldestContext = this.persistentContexts.get(oldestProfile);
+        if (oldestContext) {
+          try {
+            await this.saveCookies(oldestProfile);
+            await oldestContext.close();
+          } catch (e) {
+            console.warn(`Failed to close oldest idle profile context: ${e}`);
+          }
+          this.persistentContexts.delete(oldestProfile);
+        }
+      }
     }
 
     const profileDir = path.join(config.browser.profileRoot, profile);
@@ -258,7 +294,7 @@ export class SessionManager {
     // Load previously saved cookies if they exist
     await this.loadCookies(context, profile);
 
-    this.persistentContexts.set(profile, context);
+    this.touchProfile(profile, context);
     return context;
   }
 

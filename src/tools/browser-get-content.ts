@@ -23,6 +23,35 @@ export function registerBrowserGetContentTool(server: McpServer, sessionManager:
     async (args) => {
       try {
         const page = sessionManager.getActivePage();
+
+        // Inject data-agent-id attributes in the live page DOM
+        await page.evaluate(() => {
+          const interactiveSelector = [
+            "a[href]",
+            "button",
+            "input:not([type='hidden'])",
+            "select",
+            "textarea",
+            "[role='button']",
+            "[onclick]",
+            "[tabindex]",
+          ].join(",");
+
+          const elements = document.querySelectorAll(interactiveSelector);
+          let nextId = 1;
+          for (const el of Array.from(elements)) {
+            if (!el.hasAttribute("data-agent-id")) {
+              el.setAttribute("data-agent-id", String(nextId));
+              nextId++;
+            } else {
+              const existingId = Number(el.getAttribute("data-agent-id"));
+              if (!Number.isNaN(existingId) && existingId >= nextId) {
+                nextId = existingId + 1;
+              }
+            }
+          }
+        });
+
         const html = await page.content();
 
         const modelProfile = getModelProfile(args.model);

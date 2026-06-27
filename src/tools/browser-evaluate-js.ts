@@ -46,10 +46,56 @@ export function registerBrowserEvaluateJsTool(server: McpServer, sessionManager:
 
         const page = sessionManager.getActivePage();
 
-        const result = await page.evaluate((script) => {
-          const fn = new Function(script);
-          return fn();
-        }, args.script);
+        const result = await page.evaluate(
+          ({ script, restricted }) => {
+            if (!restricted) {
+              const fn = new Function(script);
+              return fn();
+            }
+
+            // Secure dynamic proxy sandbox when running in restricted mode
+            const safeSandbox = {
+              document: new Proxy(document, {
+                get(target, prop) {
+                  if (prop === "cookie") {
+                    throw new Error("Access to 'document.cookie' is blocked in restricted mode.");
+                  }
+                  const value = Reflect.get(target, prop);
+                  return typeof value === "function" ? value.bind(target) : value;
+                },
+              }),
+              window: new Proxy(window, {
+                get(target, prop) {
+                  const blockedApis = [
+                    "fetch",
+                    "XMLHttpRequest",
+                    "WebSocket",
+                    "EventSource",
+                    "localStorage",
+                    "sessionStorage",
+                  ];
+                  if (typeof prop === "string" && blockedApis.includes(prop)) {
+                    throw new Error(`Access to 'window.${prop}' is blocked in restricted mode.`);
+                  }
+                  const value = Reflect.get(target, prop);
+                  return typeof value === "function" ? value.bind(target) : value;
+                },
+              }),
+            };
+
+            const wrappedFunction = new Function(
+              "sandbox",
+              `with (sandbox) {
+                const execute = () => {
+                  ${script}
+                };
+                return execute();
+              }`
+            );
+            return wrappedFunction(safeSandbox);
+          },
+          { script: args.script, restricted: args.restricted }
+        );
 
         const payload = {
           url: page.url(),

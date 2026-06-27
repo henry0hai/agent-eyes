@@ -5,7 +5,7 @@ import type { SessionManager } from "../browser/session-manager.js";
 const searchInputSchema = z.object({
   query: z.string().trim().min(1).max(500),
   maxResults: z.number().int().min(1).max(10).optional().default(5),
-  searchEngine: z.enum(["duckduckgo", "google", "bing"]).optional().default("duckduckgo"),
+  searchEngine: z.enum(["duckduckgo", "google", "bing"]).optional().default("google"),
   searchUrlTemplate: z.string().trim().min(1).optional(),
   timeoutMs: z.number().int().positive().max(120000).optional().default(30000),
 });
@@ -45,51 +45,70 @@ export function registerBrowserSearchTool(server: McpServer, sessionManager: Ses
 
         const page = sessionManager.getActivePage();
 
-        const links = await page.evaluate((maxResults) => {
-          const anchors = Array.from(document.querySelectorAll("a"));
-          const seen = new Set<string>();
-          const output: Array<{ title: string; url: string }> = [];
-
-          for (const anchor of anchors) {
-            const href = anchor.getAttribute("href") ?? "";
-            const title = (anchor.textContent ?? "").trim().replace(/\s+/g, " ");
-            if (!href || !title) {
-              continue;
+        const links = await page.evaluate(
+          ({ maxResults, engine }) => {
+            // Engine-specific selectors to filter out utility navigation links
+            let selector = "a";
+            if (engine === "google") {
+              selector = "div.g a[data-ved], a[data-ved] h3, div.g a";
+            } else if (engine === "duckduckgo") {
+              selector = "a[data-testid='result-title-a']";
+            } else if (engine === "bing") {
+              selector = "li.b_algo h2 a";
             }
 
-            const absolute = (() => {
-              try {
-                return new URL(href, window.location.href).toString();
-              } catch {
-                return "";
+            let anchors = Array.from(document.querySelectorAll(selector));
+
+            // Fallback to all anchors if engine-specific query yielded nothing
+            if (anchors.length === 0 && selector !== "a") {
+              anchors = Array.from(document.querySelectorAll("a"));
+            }
+
+            const seen = new Set<string>();
+            const output: Array<{ title: string; url: string }> = [];
+
+            for (const anchor of anchors) {
+              const href = anchor.getAttribute("href") ?? "";
+              const title = (anchor.textContent ?? "").trim().replace(/\s+/g, " ");
+              if (!href || !title) {
+                continue;
               }
-            })();
 
-            if (!absolute || !absolute.startsWith("http")) {
-              continue;
+              const absolute = (() => {
+                try {
+                  return new URL(href, window.location.href).toString();
+                } catch {
+                  return "";
+                }
+              })();
+
+              if (!absolute || !absolute.startsWith("http")) {
+                continue;
+              }
+
+              if (
+                absolute.includes("/settings") ||
+                absolute.includes("/preferences") ||
+                absolute.includes("javascript:")
+              ) {
+                continue;
+              }
+
+              if (seen.has(absolute)) {
+                continue;
+              }
+
+              seen.add(absolute);
+              output.push({ title, url: absolute });
+              if (output.length >= maxResults) {
+                break;
+              }
             }
 
-            if (
-              absolute.includes("/settings") ||
-              absolute.includes("/preferences") ||
-              absolute.includes("javascript:")
-            ) {
-              continue;
-            }
-
-            if (seen.has(absolute)) {
-              continue;
-            }
-
-            seen.add(absolute);
-            output.push({ title, url: absolute });
-            if (output.length >= maxResults) {
-              break;
-            }
-          }
-
-          return output;
-        }, args.maxResults);
+            return output;
+          },
+          { maxResults: args.maxResults, engine: args.searchEngine }
+        );
 
         const payload = {
           query: args.query,

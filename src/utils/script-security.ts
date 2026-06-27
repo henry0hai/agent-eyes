@@ -1,13 +1,13 @@
 const BLOCKED_PATTERNS = [
-  /window\./i,
-  /document\./i,
+  /document\.cookie/i,
   /eval\(/i,
   /Function\(/i,
-  /localStorage/i,
-  /sessionStorage/i,
-  /location\./i,
   /fetch\(/i,
   /XMLHttpRequest/i,
+  /WebSocket/i,
+  /location\.replace/i,
+  /location\.href\s*=/i,
+  /navigator\.credentials/i,
 ];
 
 export function isRestrictedScript(script: string): boolean {

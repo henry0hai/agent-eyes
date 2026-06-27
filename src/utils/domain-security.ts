@@ -27,12 +27,18 @@ export function isDomainAllowed(url: string, config: DomainSecurityConfig): bool
     return false;
   }
 
-  const isInSet = config.domains.has(hostname);
+  let isMatch = false;
+  for (const pattern of config.domains) {
+    if (pattern === "*" || matchesDomainPattern(hostname, pattern)) {
+      isMatch = true;
+      break;
+    }
+  }
 
   if (config.mode === "allowlist") {
-    return isInSet;
+    return isMatch;
   } else if (config.mode === "denylist") {
-    return !isInSet;
+    return !isMatch;
   }
 
   return true;

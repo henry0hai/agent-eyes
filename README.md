@@ -174,3 +174,92 @@ The integration tests validate:
 - ai-orchestrator-agent-driven: High-level prompt execution with JSON extraction
 - browser-tools: Screenshot waits for dynamic content (YouTube SPA hydration)
 - dom extraction: 5-phase system (chunking, reconciliation, consensus, caching, thresholds)
+
+## Client Integration & Production Simulation
+
+For general browser automation goals, you should drive the browser step-by-step from your own orchestration service (as `ai_orchestrate_workflow` is optimized specifically for YouTube metadata extraction).
+
+### 1. General Agent Loop Client Script
+
+We provide a production-ready simulation client script in [examples/general-agent-client.ts](examples/general-agent-client.ts) that demonstrates how to:
+- Connect to the `agent-eyes` MCP server over stdio transport.
+- Query a local Ollama model (e.g. `gemma4:e4b-it-q4_K_M`) using simplified HTML context and action history.
+- Run actions step-by-step using MCP tools.
+
+### 2. Running Simulations
+
+You can evaluate the system on any prompt goal using:
+
+```bash
+# Run with default goal (VNExpress news summary)
+npx tsx examples/general-agent-client.ts
+
+# Run with a custom prompt
+npx tsx examples/general-agent-client.ts "search what is the best trend in github.com"
+```
+
+### 3. Capturing Debug Screenshots
+
+For easier debugging, you can enable step-by-step browser screenshots by appending the `--screenshot` CLI option. This will capture viewports at each step using the `browser_screenshot` tool and write them to a local `debug-screenshots/` directory:
+
+```bash
+npx tsx examples/general-agent-client.ts "search what is the current stock for VCB (HOSE vn)" --screenshot
+```
+
+### 4. Integration Code Pattern
+
+To call this MCP server from your own Node.js service, use the following code pattern:
+
+```typescript
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const transport = new StdioClientTransport({
+  command: "npx",
+  args: ["tsx", "src/index.ts"],
+  cwd: "/path/to/agent-eyes",
+});
+
+const client = new Client(
+  { name: "my-orchestrator", version: "1.0.0" },
+  { capabilities: {} }
+);
+
+await client.connect(transport);
+
+// 1. Navigate
+await client.callTool({
+  name: "browser_navigate",
+  arguments: { url: "https://vnexpress.net" }
+});
+
+// 2. Get simplified page content for LLM context
+const contentResult = await client.callTool({
+  name: "browser_get_content",
+  arguments: { format: "simplified-html", includeInteractiveMap: true }
+});
+const textContent = (contentResult as any).content?.find((c: any) => c.type === "text")?.text;
+const payload = JSON.parse(textContent);
+console.log(payload.content); // Simplified HTML content
+console.log(payload.interactiveMap); // Actionable ID mapping
+
+// 3. Interact (e.g. click element with data-agent-id="34")
+await client.callTool({
+  name: "browser_interact",
+  arguments: { action: "click", target: "34" }
+});
+
+// 4. Capture screenshot for debugging
+const screenshotResult = await client.callTool({
+  name: "browser_screenshot",
+  arguments: { fullPage: false }
+});
+const imageItem = (screenshotResult as any).content?.find((c: any) => c.type === "image");
+if (imageItem?.data) {
+  // imageItem.data contains raw base64 PNG data
+  fs.writeFileSync("debug-step.png", Buffer.from(imageItem.data, "base64"));
+}
+
+await client.close();
+```
+

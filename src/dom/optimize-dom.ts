@@ -78,14 +78,21 @@ export function optimizeDom(input: OptimizeDomInput): OptimizedContent {
       continue;
     }
 
-    const id = nextId;
-    nextId += 1;
+    const node = $(el);
+    const existingIdAttr = node.attr("data-agent-id");
+    const id = existingIdAttr ? Number(existingIdAttr) : nextId;
+
+    if (existingIdAttr) {
+      if (id >= nextId) {
+        nextId = id + 1;
+      }
+    } else {
+      node.attr("data-agent-id", String(id));
+      nextId += 1;
+    }
 
     const marker = `[ID: ${id}]`;
-    const node = $(el);
     const tag = el.tagName;
-    node.attr("data-agent-id", String(id));
-
     if (["a", "button"].includes(tag)) {
       node.prepend(`${marker} `);
     } else {
