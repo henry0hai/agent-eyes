@@ -87,7 +87,25 @@ function cleanAndParseJson(raw: string): any {
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
     throw new Error(`No JSON found in: ${raw}`);
   }
-  return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+  
+  let jsonSubStr = cleaned.slice(firstBrace, lastBrace + 1);
+  
+  // Escape raw control characters (like literal tabs or newlines) inside JSON string values
+  jsonSubStr = jsonSubStr.replace(/"(?:\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"/g, (match) => {
+    return match.replace(/[\x00-\x1f]/g, (ch) => {
+      switch (ch) {
+        case "\b": return "\\b";
+        case "\t": return "\\t";
+        case "\n": return "\\n";
+        case "\f": return "\\f";
+        case "\r": return "\\r";
+        default:
+          return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
+      }
+    });
+  });
+
+  return JSON.parse(jsonSubStr);
 }
 
 async function callTool(
@@ -154,7 +172,15 @@ function buildPrompt(state: AgentState, step: number): string {
     ? `\nFocused Page Content:\n${state.focusedContent.slice(0, 12000)}`
     : "";
 
+  const dateStr = new Date().toLocaleDateString("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+
   return `Goal: ${goal}
+Current Date: ${dateStr}
 Step: ${step}/${maxSteps}
 
 ${pageContext}${focusedBlock}${collected}
