@@ -1,0 +1,43 @@
+{
+  "name": "agent-eyes",
+  "version": "1.0.0",
+  "description": "MCP web browser tooling server for local AI agents",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:e2e": "NODE_OPTIONS='--max-old-space-size=512' vitest run tests/integration/huntrix-golden-e2e.test.ts --reporter=verbose",
+    "test:ai-live": "NODE_OPTIONS='--max-old-space-size=512' RUN_LIVE_AI_ORCHESTRATOR_TEST=true vitest run tests/integration/ai-orchestrator-live.test.ts --reporter=verbose",
+    "test:ai-live:dynamic": "NODE_OPTIONS='--max-old-space-size=512' RUN_LIVE_AI_ORCHESTRATOR_TEST=true vitest run tests/integration/ai-orchestrator-live.test.ts --reporter=verbose",
+    "test:ai-client-example": "vitest run tests/integration/ai-orchestrate-mcp-client.test.ts --reporter=verbose",
+    "warm-session": "tsx scripts/warm-session.ts",
+    "prepare": "husky"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "AGPL-3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "cheerio": "^1.2.0",
+    "dotenv": "^17.4.2",
+    "playwright": "^1.61.0",
+    "turndown": "^7.2.4",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "@types/turndown": "^5.0.6",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.0.8",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.9"
+  }
+}

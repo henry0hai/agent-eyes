@@ -1,0 +1,14 @@
+#!/bin/sh
+
+echo "🧪 Running tests before commit..."
+npm test
+
+if [ $? -ne 0 ]; then
+  echo ""
+  echo "❌ Tests failed! Commit aborted."
+  echo "Please fix the failing tests and try again."
+  exit 1
+fi
+
+echo ""
+echo "✅ All tests passed! Proceeding with commit..."

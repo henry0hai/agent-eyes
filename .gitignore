@@ -1,0 +1,18 @@
+node_modules/
+dist/
+.playwright/
+test-screenshots/
+
+# environment files
+.env
+.env.*
+!.env.example
+
+# OS/editor noise
+.DS_Store
+*.log
+
+# Browser profiles and persisted session state
+.agent-eye/
+profiles/
+playwright/.auth/
