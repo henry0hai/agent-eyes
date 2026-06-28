@@ -180,6 +180,13 @@ function isValidCssSelector(s: string): boolean {
 
 /**
  * Build a PageMap from chunk summaries using the LLM.
+ *
+ * If `html` is provided, real DOM-observed class/id selectors are extracted
+ * and injected into the LLM prompt, and the LLM's proposed selectors are
+ * validated against the live DOM (zero-match selectors are discarded and
+ * supplemented with DOM-discovered candidates). This dramatically improves
+ * selector accuracy on sites where Turndown's markdown conversion would
+ * otherwise destroy class information before the LLM sees it.
  */
 export async function buildPageMap(
   chunks: PageChunk[],
@@ -187,6 +194,7 @@ export async function buildPageMap(
   title: string,
   ollama: OllamaClient,
   model: string,
+  html?: string,
 ): Promise<PageMap> {
   const domain = extractDomain(url);
 
@@ -194,13 +202,22 @@ export async function buildPageMap(
     .map((c) => `=== Chunk ${c.index + 1} ===\n${c.summary || c.content.slice(0, 500)}`)
     .join("\n\n");
 
+  // Real DOM-observed candidate selectors — pre-computed so the LLM picks
+  // from selectors that actually exist on the page instead of guessing.
+  const domCandidates = html ? extractDomCandidateSelectors(html, 12) : [];
+  const candidateBlock = domCandidates.length > 0
+    ? `\n\nCandidate selectors observed in the live DOM (use these when relevant):\n${domCandidates
+        .map((c) => `- ${c.selector} (matches=${c.matchCount}, textLen=${c.totalTextLength})`)
+        .join("\n")}`
+    : "";
+
   const prompt = `URL: ${url}
 Page Title: ${title}
 
 Chunk Summaries:
-${summaryBlock}
+${summaryBlock}${candidateBlock}
 
-Build a PageMap JSON for this page.`;
+Build a PageMap JSON for this page. Prefer selectors from the "Candidate selectors observed in the live DOM" list above when they fit the content type.`;
 
   let raw = "";
   try {
@@ -227,10 +244,24 @@ Build a PageMap JSON for this page.`;
     const validContent = (parsed.contentSelectors || []).filter(isValidCssSelector);
     const validNoise = (parsed.noiseSelectors || []).filter(isValidCssSelector);
 
-    // Heuristic fallback: scan summaries for class names that look like content containers
-    const heuristicSelectors = validContent.length === 0
-      ? extractHeuristicSelectors(chunks, url)
-      : validContent;
+    // If we have HTML, validate against live DOM and merge with DOM candidates.
+    // Otherwise, fall back to the legacy heuristic scan over chunk summaries.
+    let finalContentSelectors: string[];
+    if (html) {
+      const resilient = buildResilientSelectorSet(html, validContent, { maxSelectors: 8 });
+      finalContentSelectors = resilient.selectors.length > 0
+        ? resilient.selectors
+        : extractHeuristicSelectors(chunks, url);
+    } else {
+      finalContentSelectors = validContent.length === 0
+        ? extractHeuristicSelectors(chunks, url)
+        : validContent;
+    }
+
+    // Also keep only noise selectors that actually exist in the DOM
+    const finalNoiseSelectors = html
+      ? validateSelectors(html, validNoise).map((entry) => entry.selector)
+      : validNoise;
 
     return {
       url,
@@ -238,21 +269,25 @@ Build a PageMap JSON for this page.`;
       title,
       pageType: parsed.pageType || "other",
       sections: (parsed.sections || []).filter((s: any) => s.selector && isValidCssSelector(s.selector)),
-      contentSelectors: heuristicSelectors,
-      noiseSelectors: validNoise,
+      contentSelectors: finalContentSelectors,
+      noiseSelectors: finalNoiseSelectors,
       overallSummary: parsed.overallSummary || "",
     };
   } catch {
-    // Fallback if LLM fails to produce valid JSON — use heuristics
+    // Fallback if LLM fails to produce valid JSON — prefer DOM candidates if available
+    const fallbackContent = domCandidates.length > 0
+      ? domCandidates.map((c) => c.selector)
+      : extractHeuristicSelectors(chunks, url);
+
     return {
       url,
       domain,
       title,
       pageType: "other",
       sections: [],
-      contentSelectors: extractHeuristicSelectors(chunks, url),
+      contentSelectors: fallbackContent,
       noiseSelectors: ["nav", "footer", ".ads", ".banner", ".adv"],
-      overallSummary: `Page at ${url} — using heuristic selectors (LLM analysis failed).`,
+      overallSummary: `Page at ${url} — using DOM-derived selectors (LLM analysis failed).`,
     };
   }
 }
@@ -287,6 +322,205 @@ export function extractWithSelectors(
 
   const combined = parts.join("\n\n---\n\n");
   return combined.length > maxChars ? combined.slice(0, maxChars) : combined;
+}
+
+// ---------------------------------------------------------------------------
+// Structured item extraction (citable sources)
+// ---------------------------------------------------------------------------
+
+export interface StructuredItem {
+  /** Which selector this item came from */
+  selector: string;
+  /** Index within that selector's matched set */
+  index: number;
+  /** Best-guess title (from h1-h6, first link text, or aria-label) */
+  headline?: string;
+  /** Short text excerpt (≤300 chars) — paragraph content with whitespace collapsed */
+  text?: string;
+  /** Absolute URL of the primary link inside the item */
+  url?: string;
+  /** Absolute URL of the primary image inside the item (lazy-load attrs supported) */
+  image?: string;
+  /** Up to 5 additional unique absolute links found inside the item */
+  links?: string[];
+}
+
+export interface ExtractStructuredItemsOptions {
+  /** Maximum items to return per selector (default 30) */
+  maxItemsPerSelector?: number;
+  /** Maximum total items across all selectors (default 60) */
+  maxTotalItems?: number;
+  /** Maximum length of `text` excerpts (default 300) */
+  maxTextChars?: number;
+}
+
+const IMAGE_LAZY_ATTRS = ["src", "data-src", "data-lazy-src", "data-original", "data-srcset", "srcset"];
+const TRACKING_PIXEL_PATTERN = /(spacer|pixel|tracking|blank|1x1)\.gif$|^data:image\/gif;base64,R0lGODlh/i;
+
+function resolveUrl(baseUrl: string, ref: string | undefined | null): string | undefined {
+  if (!ref) return undefined;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith("javascript:") || trimmed.startsWith("#")) return undefined;
+  if (trimmed.startsWith("data:")) return undefined; // skip inlined base64 images
+  try {
+    return new URL(trimmed, baseUrl).href;
+  } catch {
+    return undefined;
+  }
+}
+
+function pickFirstFromSrcset(srcset: string): string | undefined {
+  // srcset format: "url1 1x, url2 2x" or "url1 480w, url2 800w"
+  const first = srcset.split(",")[0]?.trim().split(/\s+/)[0];
+  return first || undefined;
+}
+
+function collapseWhitespace(s: string): string {
+  return s.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Extract structured, citable items from matched DOM elements.
+ *
+ * For each element matched by the provided selectors, produces a compact
+ * record containing the headline, a short text excerpt, the primary link
+ * (resolved to absolute URL), and the primary image (with lazy-load attr
+ * support). This gives downstream LLMs concrete sources to cite instead
+ * of pure text summaries.
+ */
+export function extractStructuredItems(
+  html: string,
+  baseUrl: string,
+  selectors: string[],
+  options: ExtractStructuredItemsOptions = {},
+): StructuredItem[] {
+  const { maxItemsPerSelector = 30, maxTotalItems = 60, maxTextChars = 300 } = options;
+  const $ = load(html);
+
+  // Strip noise so it doesn't appear inside extracted items
+  for (const tag of ["script", "style", "noscript", "template"]) {
+    try { $(tag).remove(); } catch { /* ignore */ }
+  }
+
+  const items: StructuredItem[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const selector of selectors) {
+    if (items.length >= maxTotalItems) break;
+    let matched;
+    try {
+      matched = $(selector);
+    } catch {
+      continue;
+    }
+
+    matched.slice(0, maxItemsPerSelector).each((idx, el) => {
+      if (items.length >= maxTotalItems) return false;
+      const node = $(el);
+
+      // Headline: prefer aria-label > h1-h6 > headline/title-like span > first anchor text
+      let headline = node.attr("aria-label")?.trim() || "";
+      if (!headline) {
+        headline = collapseWhitespace(node.find("h1,h2,h3,h4,h5,h6").first().text());
+      }
+      if (!headline) {
+        const headlineSpan = node.find('[class*="headline" i], [class*="title" i]').first();
+        if (headlineSpan.length > 0) {
+          headline = collapseWhitespace(headlineSpan.text());
+        }
+      }
+      if (!headline) {
+        // Final fallback: first anchor text, capped at first sentence to avoid grabbing
+        // the entire card's paragraph content
+        const anchorText = collapseWhitespace(node.find("a").first().text());
+        if (anchorText) {
+          const firstSentence = anchorText.split(/(?<=[.!?])\s+/)[0] || anchorText;
+          headline = firstSentence.length > 200 ? firstSentence.slice(0, 200) : firstSentence;
+        }
+      }
+      if (headline && headline.length > 250) headline = headline.slice(0, 250).trim() + "…";
+
+      // Collect all hrefs (self if anchor + descendants), resolve each, dedup, skip invalid
+      const rawHrefs: string[] = [];
+      if (node.is("a")) {
+        const self = node.attr("href");
+        if (self) rawHrefs.push(self);
+      }
+      node.find("a[href]").each((_, a) => {
+        const h = $(a).attr("href");
+        if (h) rawHrefs.push(h);
+      });
+
+      const resolvedHrefs: string[] = [];
+      const seenInItem = new Set<string>();
+      for (const raw of rawHrefs) {
+        const resolved = resolveUrl(baseUrl, raw);
+        if (resolved && !seenInItem.has(resolved)) {
+          seenInItem.add(resolved);
+          resolvedHrefs.push(resolved);
+        }
+        if (resolvedHrefs.length >= 6) break;
+      }
+      const url = resolvedHrefs[0];
+      const extraLinks = url ? resolvedHrefs.slice(1, 6) : resolvedHrefs.slice(0, 5);
+
+      // Primary image: scan img elements for src/data-src/srcset, skip tracking pixels
+      let image: string | undefined;
+      const imgs = node.find("img").toArray();
+      // Also consider the element itself if it's an <img>
+      if (node.is("img")) imgs.unshift(el as any);
+      for (const img of imgs) {
+        const $img = $(img);
+        for (const attr of IMAGE_LAZY_ATTRS) {
+          const raw = $img.attr(attr);
+          if (!raw) continue;
+          const candidate = attr === "srcset" || attr === "data-srcset"
+            ? pickFirstFromSrcset(raw)
+            : raw;
+          if (!candidate) continue;
+          if (TRACKING_PIXEL_PATTERN.test(candidate)) continue;
+          const resolved = resolveUrl(baseUrl, candidate);
+          if (resolved) {
+            image = resolved;
+            break;
+          }
+        }
+        if (image) break;
+      }
+
+      // Text excerpt: collapse whitespace, prefer paragraph text minus headline
+      const fullText = collapseWhitespace(node.text());
+      let text: string | undefined;
+      if (fullText) {
+        const withoutHeadline = headline && fullText.startsWith(headline)
+          ? fullText.slice(headline.length).trim()
+          : fullText;
+        text = (withoutHeadline || fullText).slice(0, maxTextChars);
+        if (text.length === maxTextChars) text = text.trim() + "…";
+      }
+
+      // Skip items with no signal at all
+      if (!headline && !text && !url && !image) return;
+
+      // Deduplicate by URL when present (same story may appear under multiple selectors)
+      if (url) {
+        if (seenUrls.has(url)) return;
+        seenUrls.add(url);
+      }
+
+      items.push({
+        selector,
+        index: idx,
+        ...(headline ? { headline } : {}),
+        ...(text ? { text } : {}),
+        ...(url ? { url } : {}),
+        ...(image ? { image } : {}),
+        ...(extraLinks.length > 0 ? { links: extraLinks } : {}),
+      });
+    });
+  }
+
+  return items;
 }
 
 // ---------------------------------------------------------------------------
@@ -375,4 +609,176 @@ export function extractHeuristicSelectors(chunks: PageChunk[], url: string): str
   // Add common article container selectors as a fallback
   const generic = ["article", "main", ".content", ".post", ".entry"];
   return sorted.length > 0 ? sorted : generic;
+}
+
+// ---------------------------------------------------------------------------
+// DOM-driven candidate selector discovery
+// ---------------------------------------------------------------------------
+
+const NOISE_CLASS_PATTERN = /(^|[\s-])(nav|header|footer|ads?|advert|banner|menu|logo|social|cookie|consent|gdpr|popup|modal|overlay|subscribe|newsletter|sidebar|share|drawer|tooltip)([\s-]|$)/i;
+const NOISE_TAGS = new Set([
+  "nav", "header", "footer", "aside", "form", "script", "style", "noscript",
+  "template", "iframe", "svg", "canvas", "button", "input", "select", "textarea",
+]);
+const STRUCTURAL_TAGS = ["article", "main", "section", "li"];
+
+function escapeClassName(cls: string): string {
+  return cls.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * Validate selectors against the live HTML using cheerio.
+ * Returns selectors that match at least one element, sorted by match count.
+ */
+export function validateSelectors(html: string, selectors: string[]): Array<{ selector: string; matchCount: number }> {
+  const $ = load(html);
+  const results: Array<{ selector: string; matchCount: number }> = [];
+
+  for (const selector of selectors) {
+    if (!selector || typeof selector !== "string") continue;
+    try {
+      const count = $(selector).length;
+      if (count > 0) {
+        results.push({ selector, matchCount: count });
+      }
+    } catch {
+      // Invalid selector, skip
+    }
+  }
+
+  return results.sort((a, b) => b.matchCount - a.matchCount);
+}
+
+export interface DomCandidate {
+  selector: string;
+  matchCount: number;
+  totalTextLength: number;
+}
+
+/**
+ * Discover candidate content selectors by scanning the live DOM for
+ * repeating containers with class names. Filters out obvious noise.
+ *
+ * Returns up to `maxResults` selectors sorted by content density.
+ */
+export function extractDomCandidateSelectors(html: string, maxResults = 8): DomCandidate[] {
+  const $ = load(html);
+
+  // Pre-strip obvious noise so it doesn't pollute candidates
+  for (const tag of ["script", "style", "noscript", "template", "iframe", "svg", "canvas"]) {
+    try { $(tag).remove(); } catch { /* ignore */ }
+  }
+
+  const counts = new Map<string, { matchCount: number; totalTextLength: number }>();
+
+  $("[class]").each((_, el) => {
+    const node = $(el);
+    const tag = (el as any).tagName?.toLowerCase?.() ?? "";
+    if (!tag || NOISE_TAGS.has(tag)) return;
+
+    const rawClass = node.attr("class") ?? "";
+    if (!rawClass || NOISE_CLASS_PATTERN.test(rawClass)) return;
+
+    // Use just the first class to keep selector specific but stable
+    const classes = rawClass.split(/\s+/).filter(Boolean);
+    if (classes.length === 0) return;
+    const primary = classes[0];
+    if (primary.length < 3) return;
+    if (NOISE_CLASS_PATTERN.test(primary)) return;
+
+    const selector = `${tag}.${escapeClassName(primary)}`;
+    const textLen = node.text().trim().length;
+    // Ignore tiny nodes (likely icons or wrappers)
+    if (textLen < 20) return;
+
+    const existing = counts.get(selector) ?? { matchCount: 0, totalTextLength: 0 };
+    existing.matchCount += 1;
+    existing.totalTextLength += textLen;
+    counts.set(selector, existing);
+  });
+
+  // Include id-based candidates (uncommon, but useful)
+  $("[id]").each((_, el) => {
+    const node = $(el);
+    const tag = (el as any).tagName?.toLowerCase?.() ?? "";
+    if (!tag || NOISE_TAGS.has(tag)) return;
+
+    const id = node.attr("id") ?? "";
+    if (!id || /(^ad|cookie|consent|nav|footer|header|gdpr|popup)/i.test(id)) return;
+
+    const selector = `#${escapeClassName(id)}`;
+    const textLen = node.text().trim().length;
+    if (textLen < 200) return; // ids should anchor substantial content
+
+    counts.set(selector, { matchCount: 1, totalTextLength: textLen });
+  });
+
+  // Include bare structural tags only if they appear repeatedly and have text
+  for (const tag of STRUCTURAL_TAGS) {
+    const matches = $(tag);
+    if (matches.length >= 3) {
+      let totalLen = 0;
+      matches.each((_, el) => {
+        totalLen += $(el).text().trim().length;
+      });
+      if (totalLen >= 500) {
+        counts.set(tag, { matchCount: matches.length, totalTextLength: totalLen });
+      }
+    }
+  }
+
+  const ranked = [...counts.entries()]
+    .map(([selector, stats]) => ({ selector, ...stats }))
+    .filter((c) => c.matchCount >= 1 && c.totalTextLength >= 100)
+    .sort((a, b) => {
+      const scoreA = a.totalTextLength + a.matchCount * 50;
+      const scoreB = b.totalTextLength + b.matchCount * 50;
+      return scoreB - scoreA;
+    });
+
+  return ranked.slice(0, maxResults);
+}
+
+/**
+ * Combine LLM-proposed selectors with DOM-discovered candidates.
+ * - Validates LLM selectors against live DOM, drops zero-match ones.
+ * - Augments with top DOM candidates so the result always has high-signal selectors.
+ *
+ * Returns a deduplicated, ranked selector list.
+ */
+export function buildResilientSelectorSet(
+  html: string,
+  llmSelectors: string[],
+  options: { maxSelectors?: number; minMatchCount?: number } = {},
+): { selectors: string[]; validated: Array<{ selector: string; matchCount: number }>; domCandidates: DomCandidate[] } {
+  const { maxSelectors = 8, minMatchCount = 1 } = options;
+
+  const validated = validateSelectors(html, llmSelectors).filter(
+    (entry) => entry.matchCount >= minMatchCount,
+  );
+  const domCandidates = extractDomCandidateSelectors(html, maxSelectors);
+
+  const merged: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of validated) {
+    if (!seen.has(entry.selector)) {
+      seen.add(entry.selector);
+      merged.push(entry.selector);
+    }
+  }
+
+  for (const candidate of domCandidates) {
+    if (merged.length >= maxSelectors) break;
+    if (!seen.has(candidate.selector)) {
+      seen.add(candidate.selector);
+      merged.push(candidate.selector);
+    }
+  }
+
+  return {
+    selectors: merged.slice(0, maxSelectors),
+    validated,
+    domCandidates,
+  };
 }

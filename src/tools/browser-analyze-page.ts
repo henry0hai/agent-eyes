@@ -16,10 +16,13 @@ import {
   summarizeChunks,
   buildPageMap,
   extractWithSelectors,
+  extractStructuredItems,
   extractDomain,
 } from "../ai/page-analyzer.js";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
 import { waitForPageReady } from "../utils/browser-helpers.js";
+import { load } from "cheerio";
+import { config } from "../config.js";
 
 const analyzePageInputSchema = z.object({
   /** Max chunks to process (default: 4 ≈ 4×8K=32K tokens of content analyzed) */
@@ -53,6 +56,8 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         const domain = extractDomain(url);
         const html = await page.content();
         const title = await page.title();
+        let refreshedFromCache = false;
+        let staleCacheReason: string | undefined;
 
         const skillManager = new SkillManager();
 
@@ -61,30 +66,67 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           const cached = skillManager.findMatchingPattern(url);
           if (cached) {
             console.log(`[analyze_page] Skill hit for "${domain}" (pattern: ${cached.pattern.urlPattern})`);
-            skillManager.incrementSuccess(domain);
 
             const focusedContent = cached.pattern.contentSelectors.length > 0
               ? extractWithSelectors(html, cached.pattern.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
               : "";
+            const items = cached.pattern.contentSelectors.length > 0
+              ? extractStructuredItems(html, url, cached.pattern.contentSelectors)
+              : [];
 
-            const payload = {
-              source: "skill-cache",
-              domain,
-              url,
-              pageType: cached.pattern.pageType,
-              contentSelectors: cached.pattern.contentSelectors,
-              noiseSelectors: cached.pattern.noiseSelectors,
-              extractionHints: cached.pattern.extractionHints,
-              focusedContent,
-              focusedContentChars: focusedContent.length,
-              skillSuccessCount: cached.skill.successCount,
-              chunksAnalyzed: 0,
-            };
+            const $ = load(html);
+            const selectorMatchCount = cached.pattern.contentSelectors.reduce((total, selector) => {
+              try {
+                return total + $(selector).length;
+              } catch {
+                return total;
+              }
+            }, 0);
 
-            return {
-              content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-              structuredContent: payload,
-            };
+            const staleByContent =
+              cached.pattern.contentSelectors.length > 0
+              && focusedContent.length <= config.skill.staleFocusedContentCharsThreshold;
+            const staleBySelector =
+              cached.pattern.contentSelectors.length > 0
+              && selectorMatchCount <= config.skill.staleSelectorMatchThreshold;
+            const staleByFailures =
+              (cached.pattern.failureCount ?? 0) >= config.skill.staleFailureRefreshThreshold;
+            const shouldRefresh = staleByFailures || (staleByContent && staleBySelector);
+
+            if (!shouldRefresh) {
+              skillManager.recordPatternSuccess(domain, cached.pattern.urlPattern);
+
+              const payload = {
+                source: "skill-cache",
+                domain,
+                url,
+                pageType: cached.pattern.pageType,
+                contentSelectors: cached.pattern.contentSelectors,
+                noiseSelectors: cached.pattern.noiseSelectors,
+                extractionHints: cached.pattern.extractionHints,
+                focusedContent,
+                focusedContentChars: focusedContent.length,
+                items,
+                itemCount: items.length,
+                selectorMatchCount,
+                skillSuccessCount: cached.skill.successCount,
+                chunksAnalyzed: 0,
+              };
+
+              return {
+                content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+                structuredContent: payload,
+              };
+            }
+
+            refreshedFromCache = true;
+            staleCacheReason = staleByFailures
+              ? `pattern failure count=${cached.pattern.failureCount ?? 0}`
+              : `focusedContent=${focusedContent.length}, selectorMatches=${selectorMatchCount}`;
+            console.warn(
+              `[analyze_page] Skill for "${domain}" appears stale (${staleCacheReason}); running fresh analysis.`
+            );
+            skillManager.recordPatternFailure(domain, cached.pattern.urlPattern);
           }
         }
 
@@ -97,7 +139,7 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         console.log(`[analyze_page] ${allChunks.length} total chunks, processing ${chunks.length}`);
 
         const summarized = await summarizeChunks(chunks, ollama, args.model);
-        const pageMap = await buildPageMap(summarized, url, title, ollama, args.model);
+        const pageMap = await buildPageMap(summarized, url, title, ollama, args.model, html);
 
         // --- Phase 3: Save skill and extract focused content ---
         const skill = skillManager.learnFromPageMap(pageMap, url);
@@ -106,9 +148,23 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         const focusedContent = pageMap.contentSelectors.length > 0
           ? extractWithSelectors(html, pageMap.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
           : "";
+        const items = pageMap.contentSelectors.length > 0
+          ? extractStructuredItems(html, url, pageMap.contentSelectors)
+          : [];
+
+        // Selector diagnostics: how many of the saved selectors actually match
+        const $ = load(html);
+        const selectorDiagnostics = pageMap.contentSelectors.map((selector) => {
+          let matchCount = 0;
+          try { matchCount = $(selector).length; } catch { /* ignore */ }
+          return { selector, matchCount };
+        });
+        const totalMatchedElements = selectorDiagnostics.reduce((sum, s) => sum + s.matchCount, 0);
 
         const payload = {
           source: "fresh-analysis",
+          refreshedFromCache,
+          staleCacheReason,
           domain,
           url,
           pageType: pageMap.pageType,
@@ -118,6 +174,10 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           overallSummary: pageMap.overallSummary,
           focusedContent,
           focusedContentChars: focusedContent.length,
+          items,
+          itemCount: items.length,
+          selectorDiagnostics,
+          totalMatchedElements,
           chunksAnalyzed: summarized.length,
           chunkSummaries: summarized.map((c) => ({ index: c.index, summary: c.summary })),
           skillSaved: true,

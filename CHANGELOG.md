@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-06-28
+
+### Added
+
+- **DOM-Aware Selector Generation (Root-Cause Fix)**
+  - Added live-DOM candidate extraction so selector generation no longer depends only on markdown-converted chunks.
+  - Added selector validation against actual DOM matches to reject zero-match/hallucinated selectors.
+  - Added resilient selector merging strategy: validated LLM selectors + DOM-discovered candidates.
+
+- **Structured Citation Extraction (`items[]`)**
+  - Added structured extraction for section items with fields like headline, text snippet, source URL, image URL, and related links.
+  - Added relative-to-absolute URL normalization for links and media.
+  - Added lazy-load image support (`data-src`, `data-lazy-src`, `srcset`, etc.) and tracking-pixel filtering.
+
+- **Richer Tool Payload Diagnostics**
+  - `browser_analyze_page` now includes selector diagnostics and matched-element counts to make extraction quality explicit.
+  - `browser_extract_section` now includes structured `items[]` per section and total item counts.
+
+- **General Agent Prompt Guardrails**
+  - Added explicit source-citation rules in agent simulation prompts.
+  - Improved loop/stale-skill guard behavior for repeated extraction failures.
+
+- **Documentation Examples**
+  - Expanded README simulation examples with real command/output patterns:
+    - CNN 10-news summary
+    - YouTube metadata extraction
+    - OpenAI vs Claude comparison + benchmark table
+    - Alphaus Cloud company profile discovery
+    - Lynk & Co 08 localized price discovery (HCMC)
+
+### Changed
+
+- Improved fresh-analysis reliability on dynamic pages by favoring selectors proven to exist in current DOM.
+- Reduced false-positive "successful analysis" responses where selectors had no real matches.
+
+### Fixed
+
+- Fixed stale skill refresh loops where re-analysis could still emit generic selectors that did not match page structure.
+- Fixed source attribution quality gaps by surfacing concrete URLs/images in structured extraction output.
+
 ## [1.0.0] - 2026-06-23
 
 ### Added
@@ -93,7 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Future Roadmap
 
-### v1.1.0 (Planned)
+### v1.2.0 (Planned)
 
 - [ ] Parallel consensus extraction runs (performance)
 - [ ] Advanced caching strategies (LRU, TTL)
@@ -101,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [ ] Custom extraction templates per domain
 - [ ] Video frame extraction
 
-### v1.2.0 (Research)
+### v1.3.0 (Research)
 
 - [ ] Distributed extraction across workers
 - [ ] Fine-tuning framework for domain-specific models
@@ -148,4 +188,4 @@ See [LICENSE](LICENSE) for full terms and commercial licensing options.
 
 ---
 
-**Last Updated**: 2026-06-23
+**Last Updated**: 2026-06-28

@@ -9,6 +9,7 @@ import { registerBrowserInteractTool } from "../../src/tools/browser-interact.js
 import { registerBrowserEvaluateJsTool } from "../../src/tools/browser-evaluate-js.js";
 import { registerBrowserScreenshotTool } from "../../src/tools/browser-screenshot.js";
 import { registerBrowserSearchTool } from "../../src/tools/browser-search.js";
+import { registerBrowserExtractSectionTool } from "../../src/tools/browser-extract-section.js";
 
 type GenericToolCallback = ToolCallback<any>;
 
@@ -38,6 +39,7 @@ function createToolHarness(): ToolHarness {
   registerBrowserEvaluateJsTool(server, sessionManager);
   registerBrowserScreenshotTool(server, sessionManager);
   registerBrowserSearchTool(server, sessionManager);
+  registerBrowserExtractSectionTool(server, sessionManager);
 
   return {
     call: async (name, args) => {
@@ -288,4 +290,28 @@ describe("browser tools integration", () => {
       await harness.close();
     }
   }, 30000);
+
+  it("returns selector diagnostics for section extraction", async () => {
+    const harness = createToolHarness();
+
+    try {
+      await harness.call("browser_navigate", {
+        url: `${baseUrl}/`,
+        waitFor: "load",
+      });
+
+      const extraction = await harness.call("browser_extract_section", {
+        selectors: ["#output", ".missing-selector"],
+      });
+      const payload = getStructuredContent(extraction);
+
+      expect(payload.totalMatchedElements).toBeGreaterThan(0);
+      expect(payload.successfulSelectors).toContain("#output");
+      expect(payload.failedSelectors).toContain(".missing-selector");
+      expect(payload.likelyStaleSelectors).toBe(false);
+      expect(Array.isArray(payload.sections)).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  });
 });

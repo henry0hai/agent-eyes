@@ -268,7 +268,7 @@ This enables Husky pre-commit hooks that run full test suite before commits. Byp
 git commit --no-verify  # Not recommended
 ```
 
-See [HOOKS_SETUP.md](HOOKS_SETUP.md) for hook configuration details.
+Hook configuration lives in `.husky/pre-commit`. The default hook runs `npm test` before each commit and aborts on failure.
 
 ## Troubleshooting
 

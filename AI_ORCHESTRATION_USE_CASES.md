@@ -469,7 +469,7 @@ If the response is an error, inspect the `error` field or the top-level error te
 ## Related Docs
 
 - [README.md](README.md)
-- [INTEGRATION.md](INTEGRATION.md)
+- [README.md](README.md#client-integration--production-simulation)
 - [EXTRACTION_PHASES.md](EXTRACTION_PHASES.md) - Detailed 5-phase extraction architecture
 - [SCREENSHOT_FIX.md](SCREENSHOT_FIX.md) - SPA hydration wait logic
 - [examples/ai-orchestrate-mcp-client.ts](examples/ai-orchestrate-mcp-client.ts)

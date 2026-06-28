@@ -50,16 +50,16 @@ npm run dev
 
 Build + start:
 
-````bash
+```bash
 npm run build
 npm run start
-```bash
+```
 
 Type check:
 
 ```bash
 npm run typecheck
-````
+```
 
 Tests:
 
@@ -76,6 +76,9 @@ Core:
 - AGENT_EYE_MAX_CHARS=50000
 - AGENT_EYE_PROFILE_ROOT=~/.agent-eye/profiles
 - AGENT_EYE_MODEL=deep-seek|llama2|default (content-budget profile for browser_get_content, not Ollama model name)
+- AGENT_EYE_SKILL_STALE_FOCUSED_CHARS=400 (refresh skill if cached focused content is too small)
+- AGENT_EYE_SKILL_STALE_SELECTOR_MATCHES=1 (refresh skill if cached selectors barely match DOM)
+- AGENT_EYE_SKILL_STALE_FAILURE_THRESHOLD=2 (refresh skill after repeated selector failures)
 
 Ollama:
 
@@ -97,6 +100,9 @@ Note: OLLAMA_MODEL from .env is loaded automatically because src/index.ts import
 - browser_interact
 - browser_screenshot (with intelligent SPA hydration waits)
 - browser_evaluate_js
+- browser_analyze_page (with skill cache + stale-skill auto-refresh)
+- browser_extract_section (token-efficient targeted extraction)
+- browser_ocr_chunk (visual fallback when selector extraction is weak)
 - ai_orchestrate_workflow
 
 ## AI Orchestration
@@ -129,7 +135,6 @@ Output:
 Use cases and integration guidance:
 
 - [AI_ORCHESTRATION_USE_CASES.md](AI_ORCHESTRATION_USE_CASES.md)
-- [INTEGRATION.md](INTEGRATION.md)
 
 ## Session Persistence
 
@@ -144,17 +149,21 @@ Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
 Agent Eye features a project-local skill caching system that maps CSS selectors to page structures to avoid redundant LLM page-analysis queries.
 
 ### 1. How Skills Are Learned & Saved
+
 - When the agent visits a page and calls the `browser_analyze_page` tool, the system checks if a matching skill pattern already exists.
 - If no skill exists, the tool splits the page into chunks, summarizes them using the local LLM, and builds a structural `PageMap` (identifying main content vs noise selectors).
 - This `PageMap` is automatically saved as a JSON skill file under the local `./agent-skills/<domain>.json` directory.
 - Consecutive page loads on the same domain increments the `successCount` of the skill.
+- Each pattern also tracks success/failure metadata so stale selectors can be detected and refreshed automatically.
 
 ### 2. Matching and URL Routing
+
 - Skill matching is entirely **URL-driven** (not prompt-driven).
 - When a page is analyzed, the system extracts the domain and matches specific path patterns using the first two directory segments (e.g., `vnexpress.net/the-thao`).
 - If no exact path-level pattern matches the current URL, the system falls back to the top-level domain pattern (`vnexpress.net`).
 
 ### 3. Managing Skills via CLI
+
 You can inspect, refresh, or remove learned domain skills using the Skill CLI:
 
 ```bash
@@ -170,13 +179,21 @@ npx tsx examples/skill-cli.ts delete vnexpress.net
 
 Alternatively, you can force the agent to overwrite an existing skill dynamically by calling `browser_analyze_page` with the `"forceReanalyze": true` argument.
 
+### 4. Stale Skill Auto-Refresh
+
+- When a cached pattern returns very low focused content and poor selector matches, the system treats the skill as stale.
+- The stale pattern is marked with a failure increment, then `browser_analyze_page` immediately falls back to fresh analysis in the same call.
+- For general-agent loops, repeated low-quality `browser_extract_section` results trigger a deterministic escalation:
+  1. Force one `browser_analyze_page` refresh
+  2. If still failing, escalate to `browser_ocr_chunk`
+
 ## Security & Quality
 
 **Code Quality**:
 
 - Pre-commit git hooks (Husky) validate all tests before commit
 - Enable with `npm run prepare`
-- Set up guide: [HOOKS_SETUP.md](HOOKS_SETUP.md)
+- Hook lives at `.husky/pre-commit` and runs `npm test`
 
 **License**:
 
@@ -198,11 +215,13 @@ Relevant integration coverage:
 
 - tests/integration/browser-tools.test.ts
 - tests/integration/huntrix-golden-e2e.test.ts
-- tests/integration/ai-orchestrator-agent-driven.test.ts
+- tests/integration/ai-orchestrator-live.test.ts
+- tests/integration/ai-orchestrate-mcp-client.test.ts
+- tests/integration/youtube-search.test.ts
 
 The integration tests validate:
 
-- ai-orchestrator-agent-driven: High-level prompt execution with JSON extraction
+- ai-orchestrator-live: High-level prompt execution with JSON extraction (requires Ollama; opt in via `RUN_LIVE_AI_ORCHESTRATOR_TEST=true`)
 - browser-tools: Screenshot waits for dynamic content (YouTube SPA hydration)
 - dom extraction: 5-phase system (chunking, reconciliation, consensus, caching, thresholds)
 
@@ -213,6 +232,7 @@ For general browser automation goals, you should drive the browser step-by-step 
 ### 1. General Agent Loop Client Script
 
 We provide a production-ready simulation client script in [examples/general-agent-client.ts](examples/general-agent-client.ts) that demonstrates how to:
+
 - Connect to the `agent-eyes` MCP server over stdio transport.
 - Query a local Ollama model (e.g. `gemma4:e4b-it-q4_K_M`) using simplified HTML context and action history.
 - Run actions step-by-step using MCP tools.
@@ -237,60 +257,218 @@ For easier debugging, you can enable step-by-step browser screenshots by appendi
 npx tsx examples/general-agent-client.ts "search what is the current stock for VCB (HOSE vn)" --screenshot
 ```
 
+### 3.1 Example: CNN News Summary (10 items)
+
+Example command:
+
+```bash
+npx tsx examples/general-agent-client.ts "go to cnn.com and summary for me list 10 of news" --screenshot
+```
+
+Expected behavior:
+
+- Agent navigates to `https://edition.cnn.com/`
+- Runs `browser_analyze_page` and extracts structured `items[]` with source URLs/images
+- Returns exactly 10 news summaries with source links
+
+```text
+🎉 Goal Reached!
+
+Based on the visible content of CNN.com from June 28, 2026, here are 10 news summaries visible on CNN.com:
+
+1. Germany's new Nazi party databases are challenging decades-held sanitized family narratives
+  Source: https://edition.cnn.com/world/germans-nazi-past-far-right-intl
+
+2. Israel's military and tech industry race to counter Hezbollah's latest threat
+  Source: https://edition.cnn.com/world/middleeast/israel-tech-hezbollah-drone-threat-intl
+
+3. The US and Iran have a deal on paper. At sea, the Strait of Hormuz is 'chaotic'
+  Source: https://edition.cnn.com/world/iran-us-hormuz-agreement-mou-intl
+
+4. Live updates: Death toll climbs to over 1,400 in Venezuela quakes
+  Source: https://edition.cnn.com/world/live-news/venezuela-earthquake-hnk
+```
+
+### 3.2 Example: YouTube Video Metadata (likes, views, release date)
+
+Example command:
+
+```bash
+npx tsx examples/general-agent-client.ts "search Golden Official, to see that video has how many like, view and release date" --screenshot
+```
+
+Expected behavior:
+
+- Agent runs YouTube-focused search via `browser_search` with `site="youtube"`
+- Navigates to the selected watch URL
+- Uses `browser_analyze_page` on the watch page to extract metadata
+- Returns video title, views, release date, and likes (if visible)
+
+Sample output excerpt:
+
+```text
+🎉 Goal Reached!
+
+Based on the provided YouTube page content for "Golden" Official Lyric Video | KPop Demon Hunters | Sony Animation:
+
+- Video Title: “Golden” Official Lyric Video | KPop Demon Hunters | Sony Animation
+- Views: 1,531,178,811 views
+- Release Date: Jun 23, 2025
+- Likes: The explicit number of likes is not visible in the provided focused content.
+```
+
+### 3.3 Example: OpenAI vs Claude News + Benchmark Table
+
+Example command:
+
+```bash
+npx tsx examples/general-agent-client.ts "list me 5 news about AI models from OpenAI and Claude, which one is better, I need some benkmark or even the table for easy compare features" --screenshot
+```
+
+Expected behavior:
+
+- Agent starts from Google search and gathers relevant comparison sources
+- Navigates into a detailed article and runs `browser_analyze_page`
+- Returns a structured comparison with benchmark values and an easy-to-read table
+- Includes a practical recommendation on “which one is better” by use case
+
+Sample output excerpt:
+
+```text
+🎉 Goal Reached!
+
+Comparative Overview (Benchmarks Table)
+
+| Category | GPT-5.4 (OpenAI) | Claude Opus 4.6 (Anthropic) | Gemini 3.1 Pro | Grok 4 |
+| :--- | :--- | :--- | :--- | :--- |
+| Coding | Strong (74.9% SWE-bench) | Strong (74%+; powers Cursor) | Good (63.8%, 1M context) | Leader (75%) |
+| Reasoning | 92.8% GPQA | 91.3% GPQA | Leader (94.3% GPQA) | Competitive |
+| Writing | Good (Canvas editor) | Leader (128K output, natural prose) | Good (Docs integration) | Uncensored style |
+| API Price (in/out per 1M) | $2.50/$15 | $15/$75 (Opus), $3/$15 (Sonnet) | $2/$12 | $2/$15 |
+
+Summary on which is better:
+- Claude Opus 4.6 is stronger for long-form writing and natural prose.
+- OpenAI GPT-5.4 remains a strong all-rounder with broad ecosystem support.
+```
+
+### 3.4 Example: Company Information Discovery (Alphaus Cloud)
+
+Example command:
+
+```bash
+npx tsx examples/general-agent-client.ts "help me to find information about Alphaus Cloud company" --screenshot
+```
+
+Expected behavior:
+
+- Agent starts with `browser_search` on Google to gather initial company sources
+- Navigates to the official website (`https://www.alphaus.cloud/en`)
+- Runs `browser_analyze_page` and refreshes stale skill selectors when needed
+- Returns a structured company profile: mission, credentials, products, and services
+
+Sample output excerpt:
+
+```text
+🎉 Goal Reached!
+
+Based on the Alphaus Cloud landing page, here is detailed information about the company:
+
+Company overview and mission:
+- Alphaus Cloud focuses on cloud cost intelligence and FinOps-driven optimization.
+
+Key credentials:
+- Claims No. 1 position in Japan with over $200M+ cloud resources managed annually.
+- Preferred FinOps solution by 25% of AWS Premier Partners in Japan.
+- Reports 3000+ monthly active users on Ripple.
+
+Core products and services:
+- Octo: cost visibility and optimization for cloud users.
+- Ripple: billing automation and reseller-focused cloud cost management.
+- Professional Services: FinOps implementation and cross-team enablement.
+```
+
+### 3.5 Example: Localized Product + Price Discovery (Lynk & Co 08 in HCMC)
+
+Example command:
+
+```bash
+npx tsx examples/general-agent-client.ts "find information about Lynk & co 08 in Vietnam? and current price for that car in Ho Chi Minh?" --screenshot
+```
+
+Expected behavior:
+
+- Agent runs localized search with Vietnamese keywords via `browser_search`
+- Uses focused content to extract product profile and local on-road pricing
+- Returns model details and city-specific price estimates for Ho Chi Minh City
+
+Sample output excerpt:
+
+```text
+🎉 Goal Reached!
+
+General information on Lynk & Co 08:
+- D-segment SUV, PHEV (1.5 Turbo + electric motor)
+- EV range up to 200 km, total range over 1,400 km
+
+Current price in Ho Chi Minh City (HCMC):
+- Lynk & Co 08 Pro:
+  - Factory list price: 1,299,000,000 VND
+  - Estimated on-road price (HCMC): 1.43-1.45 billion VND
+- Lynk & Co 08 Halo:
+  - Factory list price: 1,389,000,000 VND
+  - Estimated on-road price (HCMC): 1.53-1.55 billion VND
+```
+
 ### 4. Integration Code Pattern
 
 To call this MCP server from your own Node.js service, use the following code pattern:
 
 ```typescript
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const transport = new StdioClientTransport({
-  command: "npx",
-  args: ["tsx", "src/index.ts"],
-  cwd: "/path/to/agent-eyes",
+  command: 'npx',
+  args: ['tsx', 'src/index.ts'],
+  cwd: '/path/to/agent-eyes',
 });
 
-const client = new Client(
-  { name: "my-orchestrator", version: "1.0.0" },
-  { capabilities: {} }
-);
+const client = new Client({ name: 'my-orchestrator', version: '1.0.0' }, { capabilities: {} });
 
 await client.connect(transport);
 
 // 1. Navigate
 await client.callTool({
-  name: "browser_navigate",
-  arguments: { url: "https://vnexpress.net" }
+  name: 'browser_navigate',
+  arguments: { url: 'https://vnexpress.net' },
 });
 
 // 2. Get simplified page content for LLM context
 const contentResult = await client.callTool({
-  name: "browser_get_content",
-  arguments: { format: "simplified-html", includeInteractiveMap: true }
+  name: 'browser_get_content',
+  arguments: { format: 'simplified-html', includeInteractiveMap: true },
 });
-const textContent = (contentResult as any).content?.find((c: any) => c.type === "text")?.text;
+const textContent = (contentResult as any).content?.find((c: any) => c.type === 'text')?.text;
 const payload = JSON.parse(textContent);
 console.log(payload.content); // Simplified HTML content
 console.log(payload.interactiveMap); // Actionable ID mapping
 
 // 3. Interact (e.g. click element with data-agent-id="34")
 await client.callTool({
-  name: "browser_interact",
-  arguments: { action: "click", target: "34" }
+  name: 'browser_interact',
+  arguments: { action: 'click', target: '34' },
 });
 
 // 4. Capture screenshot for debugging
 const screenshotResult = await client.callTool({
-  name: "browser_screenshot",
-  arguments: { fullPage: false }
+  name: 'browser_screenshot',
+  arguments: { fullPage: false },
 });
-const imageItem = (screenshotResult as any).content?.find((c: any) => c.type === "image");
+const imageItem = (screenshotResult as any).content?.find((c: any) => c.type === 'image');
 if (imageItem?.data) {
   // imageItem.data contains raw base64 PNG data
-  fs.writeFileSync("debug-step.png", Buffer.from(imageItem.data, "base64"));
+  fs.writeFileSync('debug-step.png', Buffer.from(imageItem.data, 'base64'));
 }
 
 await client.close();
 ```
-

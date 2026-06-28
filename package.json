@@ -3,6 +3,14 @@
   "version": "1.0.0",
   "description": "MCP web browser tooling server for local AI agents",
   "main": "dist/index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/henry0hai/agent-eyes.git"
+  },
+  "bugs": {
+    "url": "https://github.com/henry0hai/agent-eyes/issues"
+  },
+  "homepage": "https://github.com/henry0hai/agent-eyes#readme",
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
@@ -16,8 +24,18 @@
     "warm-session": "tsx scripts/warm-session.ts",
     "prepare": "husky"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "playwright",
+    "browser-automation",
+    "ai-agent",
+    "ollama",
+    "llm",
+    "web-scraping",
+    "dom-extraction"
+  ],
+  "author": "Henry (@henry0hai)",
   "license": "AGPL-3.0",
   "type": "module",
   "engines": {

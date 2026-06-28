@@ -15,6 +15,7 @@ import { optimizeDom } from "../dom/optimize-dom.js";
 import { load } from "cheerio";
 import TurndownService from "turndown";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
+import { extractStructuredItems, type StructuredItem } from "../ai/page-analyzer.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 
@@ -70,6 +71,8 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
           content: string;
           itemCount: number;
           approximateTokens: number;
+          matchedElements: number;
+          items: StructuredItem[];
         }> = [];
 
         let totalChars = 0;
@@ -80,7 +83,7 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
           try {
             const matched = $fresh(selector);
             if (matched.length === 0) {
-              sections.push({ selector, content: "(no elements matched)", itemCount: 0, approximateTokens: 0 });
+              sections.push({ selector, content: "(no elements matched)", itemCount: 0, approximateTokens: 0, matchedElements: 0, items: [] });
               continue;
             }
 
@@ -111,11 +114,17 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
             const content = items.join("\n\n---\n\n");
             totalChars += content.length;
 
+            const structuredItems = extractStructuredItems(freshHtml, url, [selector], {
+              maxItemsPerSelector: args.maxItemsPerSelector ?? 30,
+            });
+
             sections.push({
               selector,
               content,
               itemCount: count,
               approximateTokens: Math.ceil(content.length / 4),
+              matchedElements: matched.length,
+              items: structuredItems,
             });
           } catch (err) {
             sections.push({
@@ -123,9 +132,16 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
               content: `Error: ${err instanceof Error ? err.message : String(err)}`,
               itemCount: 0,
               approximateTokens: 0,
+              matchedElements: 0,
+              items: [],
             });
           }
         }
+
+        const failedSelectors = sections.filter((s) => s.matchedElements === 0).map((s) => s.selector);
+        const successfulSelectors = sections.filter((s) => s.matchedElements > 0).map((s) => s.selector);
+        const totalMatchedElements = sections.reduce((sum, s) => sum + s.matchedElements, 0);
+        const totalItems = sections.reduce((sum, s) => sum + s.items.length, 0);
 
         const payload = {
           url,
@@ -133,6 +149,11 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
           sections,
           totalChars,
           approximateTokens: Math.ceil(totalChars / 4),
+          failedSelectors,
+          successfulSelectors,
+          totalMatchedElements,
+          totalItems,
+          likelyStaleSelectors: successfulSelectors.length === 0 && args.selectors.length > 0,
         };
 
         return {

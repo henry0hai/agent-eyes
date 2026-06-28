@@ -24,15 +24,31 @@ export interface PagePattern {
   noiseSelectors: string[];
   /** Field → CSS selector for structured data extraction */
   extractionHints: Record<string, string>;
+  /** When this pattern was first learned */
+  learnedAt?: string;
+  /** Last time this pattern was refreshed */
+  updatedAt?: string;
+  /** Pattern-level success counter */
+  successCount?: number;
+  /** Pattern-level failure counter */
+  failureCount?: number;
+  /** Last time this pattern was validated successfully */
+  lastValidatedAt?: string;
+  /** Last time this pattern failed to extract content */
+  lastFailedAt?: string;
 }
 
 export interface DomainSkill {
   domain: string;
   patterns: PagePattern[];
   learnedAt: string;
+  updatedAt?: string;
+  lastValidatedAt?: string;
   version: number;
   /** Count of successful uses (incremented on each hit) */
   successCount: number;
+  /** Count of failed uses (for stale detection) */
+  failureCount?: number;
   /** Metadata for display */
   notes?: string;
 }
@@ -66,7 +82,7 @@ export class SkillManager {
     if (!fs.existsSync(filePath)) return null;
     try {
       const raw = fs.readFileSync(filePath, "utf-8");
-      return JSON.parse(raw) as DomainSkill;
+      return this.normalizeSkill(JSON.parse(raw) as DomainSkill);
     } catch {
       return null;
     }
@@ -74,7 +90,7 @@ export class SkillManager {
 
   saveSkill(skill: DomainSkill): void {
     const filePath = this.skillPath(skill.domain);
-    fs.writeFileSync(filePath, JSON.stringify(skill, null, 2), "utf-8");
+    fs.writeFileSync(filePath, JSON.stringify(this.normalizeSkill(skill), null, 2), "utf-8");
   }
 
   // ---------------------------------------------------------------------------
@@ -110,13 +126,16 @@ export class SkillManager {
    * Update (or create) a domain skill from a freshly built PageMap.
    */
   learnFromPageMap(pageMap: PageMap, url: string, hints: Record<string, string> = {}): DomainSkill {
+    const now = new Date().toISOString();
     const domain = pageMap.domain;
     const existing = this.loadSkill(domain) ?? {
       domain,
       patterns: [],
-      learnedAt: new Date().toISOString(),
+      learnedAt: now,
       version: 1,
       successCount: 0,
+      failureCount: 0,
+      updatedAt: now,
     };
 
     const urlPattern = this.toUrlPattern(url, domain);
@@ -127,17 +146,26 @@ export class SkillManager {
       contentSelectors: pageMap.contentSelectors,
       noiseSelectors: pageMap.noiseSelectors,
       extractionHints: hints,
+      learnedAt: now,
+      updatedAt: now,
+      successCount: 0,
+      failureCount: 0,
     };
 
     // Replace existing pattern for same urlPattern, or append
     const idx = existing.patterns.findIndex((p) => p.urlPattern === urlPattern);
     if (idx >= 0) {
-      existing.patterns[idx] = newPattern;
+      existing.patterns[idx] = {
+        ...existing.patterns[idx],
+        ...newPattern,
+        learnedAt: existing.patterns[idx].learnedAt ?? now,
+      };
     } else {
       existing.patterns.push(newPattern);
     }
 
-    existing.learnedAt = new Date().toISOString();
+    existing.learnedAt = now;
+    existing.updatedAt = now;
     existing.version = (existing.version ?? 0) + 1;
 
     this.saveSkill(existing);
@@ -152,6 +180,43 @@ export class SkillManager {
     const skill = this.loadSkill(domain);
     if (!skill) return;
     skill.successCount = (skill.successCount ?? 0) + 1;
+    skill.lastValidatedAt = new Date().toISOString();
+    skill.updatedAt = new Date().toISOString();
+    this.saveSkill(skill);
+  }
+
+  recordPatternSuccess(domain: string, urlPattern: string): void {
+    const skill = this.loadSkill(domain);
+    if (!skill) return;
+    const pattern = skill.patterns.find((p) => p.urlPattern === urlPattern);
+    if (!pattern) return;
+
+    const now = new Date().toISOString();
+    skill.successCount = (skill.successCount ?? 0) + 1;
+    skill.lastValidatedAt = now;
+    skill.updatedAt = now;
+
+    pattern.successCount = (pattern.successCount ?? 0) + 1;
+    pattern.lastValidatedAt = now;
+    pattern.updatedAt = now;
+
+    this.saveSkill(skill);
+  }
+
+  recordPatternFailure(domain: string, urlPattern: string): void {
+    const skill = this.loadSkill(domain);
+    if (!skill) return;
+    const pattern = skill.patterns.find((p) => p.urlPattern === urlPattern);
+    if (!pattern) return;
+
+    const now = new Date().toISOString();
+    skill.failureCount = (skill.failureCount ?? 0) + 1;
+    skill.updatedAt = now;
+
+    pattern.failureCount = (pattern.failureCount ?? 0) + 1;
+    pattern.lastFailedAt = now;
+    pattern.updatedAt = now;
+
     this.saveSkill(skill);
   }
 
@@ -202,5 +267,32 @@ export class SkillManager {
     } catch {
       return domain;
     }
+  }
+
+  private normalizeSkill(skill: DomainSkill): DomainSkill {
+    const now = new Date().toISOString();
+    const learnedAt = skill.learnedAt ?? now;
+    const updatedAt = skill.updatedAt ?? learnedAt;
+
+    return {
+      domain: skill.domain,
+      patterns: (skill.patterns ?? []).map((pattern) => {
+        const patternLearnedAt = pattern.learnedAt ?? learnedAt;
+        return {
+          ...pattern,
+          learnedAt: patternLearnedAt,
+          updatedAt: pattern.updatedAt ?? patternLearnedAt,
+          successCount: pattern.successCount ?? 0,
+          failureCount: pattern.failureCount ?? 0,
+        };
+      }),
+      learnedAt,
+      updatedAt,
+      lastValidatedAt: skill.lastValidatedAt,
+      version: skill.version ?? 1,
+      successCount: skill.successCount ?? 0,
+      failureCount: skill.failureCount ?? 0,
+      notes: skill.notes,
+    };
   }
 }

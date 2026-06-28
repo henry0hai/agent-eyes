@@ -51,6 +51,7 @@ You have access to these tools:
 5. browser_screenshot: {}  — capture a screenshot
 6. browser_evaluate_js: { "script": "..." }  — run JavaScript on the page
 7. browser_analyze_page: { "maxChunks": 8 }  — analyze page structure, learn CSS selectors.
+  - Force refresh mode: { "maxChunks": 8, "forceReanalyze": true } when cached selectors appear stale.
 8. browser_ocr_chunk: { "region": { "x": 0, "y": 0, "width": 1920, "height": 200 } } — SMART: use OCR + semantic DOM chunking to read visual text and element bounding boxes. Use optional "region" to extract only a specific visual area. Great for reading video metadata, article stats, etc.
 9. browser_extract_section: { "selectors": [".css-selector"] }  — extract ONLY specific sections.
 10. complete: { "answer": "..." }  — finish and return the final answer
@@ -59,14 +60,18 @@ WORKFLOW RULES:
 - When you use browser_search, the search results will be provided directly in the focused content. DO NOT call browser_analyze_page after browser_search.
 - To visit a link from search results, use browser_navigate with the URL from the results. NEVER invent or guess URLs — only use URLs provided in search results.
 - After navigating to a new non-search page → ALWAYS call browser_analyze_page OR browser_ocr_chunk first to understand the page structure.
-- browser_analyze_page returns: pageType, contentSelectors, focusedContent (already extracted!), overallSummary.
+- browser_analyze_page returns: pageType, contentSelectors, focusedContent (already extracted!), overallSummary, AND items[] (structured array of {headline, text, url, image, links} per matched element — these are your citable sources).
+- browser_extract_section returns sections[] where each section has items[] with the same structured fields.
 - browser_ocr_chunk returns: visual OCR text and semantic dom chunks with text, coordinates, and selectors.
 - If focusedContent from browser_analyze_page has enough info → use it directly, don't call more tools.
 - OCR FALLBACK: If browser_analyze_page returns less than 1000 chars of focusedContent on a page that should have visible content, try browser_ocr_chunk as a fallback — it reads text directly from the rendered screen.
 - For subsequent reads of the same page → use browser_extract_section with the learned selectors.
+- STALE SKILL GUARD: If browser_extract_section fails repeatedly (no matches / very low chars) on same page, call browser_analyze_page with forceReanalyze=true once.
+- LOOP GUARD: Do not repeat the same browser_extract_section with identical args more than 2 times. Escalate to browser_analyze_page(forceReanalyze) then browser_ocr_chunk.
 - Collect data incrementally; when you have all required data → call complete.
 - NEVER call browser_get_content or browser_analyze_page more than once per page visit without navigating.
 - STRICT COMPLETENESS: If the goal specifies a number of items (e.g., "10 news", "5 benchmarks"), you MUST list exactly that number of items in your final answer. Do not truncate, omit, or stop early. If the current focused content contains fewer items, use browser_extract_section or navigate to find more items before calling complete.
+- SOURCE CITATIONS: Whenever items[] is present in tool output, your final answer MUST cite the source URL for each item (and include the image URL when available). Prefer the exact items[].url and items[].image values — never fabricate or rewrite URLs. Save each item's headline + url (and image when present) to the "remember" array so they survive across steps. Format the final answer so each numbered item shows: headline, brief description, Source: <url>, and Image: <url> when an image is available.
 
 YOUTUBE TIPS:
 - If the goal mentions YouTube or you need to find a YouTube video, use browser_search with site="youtube" to search directly on YouTube. This returns video URLs you can navigate to.
@@ -193,6 +198,9 @@ interface AgentState {
   focusedContent: string;       // latest focused content from analyze or extract
   overallSummary: string;       // page summary from analyzer
   collectedData: string[];      // accumulated facts/items across steps
+  consecutiveExtractionFailures: number;
+  lastActionSignature: string;
+  forcedReanalyzeUrl: string;
   history: Array<{ step: number; action: string; result: string }>;
 }
 
@@ -266,6 +274,9 @@ async function runAgent() {
     focusedContent: "",
     overallSummary: "",
     collectedData: [],
+    consecutiveExtractionFailures: 0,
+    lastActionSignature: "",
+    forcedReanalyzeUrl: "",
     history: [],
   };
 
@@ -342,6 +353,31 @@ async function runAgent() {
         console.log(decision.arguments?.answer || decision.reasoning);
         console.log("==================================================\n");
         break;
+      }
+
+      // --- Loop guard: prevent repeated failed extraction loops ---
+      const actionSignature = `${decision.action}:${JSON.stringify(decision.arguments || {})}`;
+      const repeatingFailedExtraction =
+        decision.action === "browser_extract_section"
+        && actionSignature === state.lastActionSignature
+        && state.consecutiveExtractionFailures >= 2;
+
+      if (repeatingFailedExtraction) {
+        if (state.forcedReanalyzeUrl !== state.currentUrl) {
+          console.warn("⚠️ Repeated failed extraction detected. Forcing fresh page re-analysis.");
+          decision = {
+            reasoning: "Repeated extraction failures detected; forcing fresh analysis to refresh stale selectors.",
+            action: "browser_analyze_page",
+            arguments: { maxChunks: 8, forceReanalyze: true },
+          };
+        } else {
+          console.warn("⚠️ Extraction still failing after re-analysis. Escalating to OCR fallback.");
+          decision = {
+            reasoning: "Extraction failed even after forced re-analysis; using OCR fallback.",
+            action: "browser_ocr_chunk",
+            arguments: {},
+          };
+        }
       }
 
       // --- URL validation guard ---
@@ -427,6 +463,10 @@ async function runAgent() {
           state.currentContentSelectors = parsed.contentSelectors || [];
           state.overallSummary = parsed.overallSummary || parsed.sections?.map((s: any) => s.description).join("; ") || "";
           state.focusedContent = parsed.focusedContent || "";
+          state.consecutiveExtractionFailures = 0;
+          if (decision.arguments?.forceReanalyze) {
+            state.forcedReanalyzeUrl = state.currentUrl;
+          }
           const src = parsed.source === "skill-cache" ? "⚡ from skill cache" : `🔬 fresh (${parsed.chunksAnalyzed} chunks)`;
           console.log(`🗺️ Page map built ${src}: type="${state.currentPageType}", ${state.currentContentSelectors.length} content selectors`);
           console.log(`📝 Focused content: ${state.focusedContent.length} chars`);
@@ -438,7 +478,17 @@ async function runAgent() {
             .filter((s: any) => s.content && s.content !== "(no elements matched)")
             .map((s: any) => `### ${s.selector}\n${s.content}`)
             .join("\n\n");
+          const failedBySignals =
+            parsed.likelyStaleSelectors === true
+            || (parsed.totalMatchedElements ?? 0) === 0
+            || (parsed.totalChars ?? 0) < 200;
+          state.consecutiveExtractionFailures = failedBySignals
+            ? state.consecutiveExtractionFailures + 1
+            : 0;
           console.log(`🔍 Extracted ${sections.length} sections, ${parsed.totalChars} total chars`);
+          if (failedBySignals) {
+            console.log(`⚠️ Extraction quality low. Consecutive failures: ${state.consecutiveExtractionFailures}`);
+          }
 
         } else if (decision.action === "browser_get_content") {
           // Fallback full content
@@ -465,6 +515,7 @@ async function runAgent() {
 
       console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
       state.history.push({ step, action: decision.action, result: resultText });
+      state.lastActionSignature = `${decision.action}:${JSON.stringify(decision.arguments || {})}`;
 
       // Capture screenshot
       await captureDebugScreenshot(client, step, decision.action);

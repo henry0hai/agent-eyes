@@ -1,4 +1,10 @@
-import { SessionManager } from "/Users/henryhai/Projects/Personal/Private/NodeJS/agent-eyes/src/browser/session-manager.js";
+/// <reference types="node" />
+
+import path from "path";
+import { fileURLToPath } from "url";
+import { SessionManager } from "../src/browser/session-manager.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function main() {
   const session = new SessionManager();
@@ -27,7 +33,7 @@ async function main() {
     }
   }
 
-  await page.screenshot({ path: "/Users/henryhai/Projects/Personal/Private/NodeJS/agent-eyes/scratch/test-search-eval.png" });
+  await page.screenshot({ path: path.join(__dirname, "test-search-eval.png") });
   console.log("Screenshot saved!");
 
   const searchData = await page.evaluate(() => {

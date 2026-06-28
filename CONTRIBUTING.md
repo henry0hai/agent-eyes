@@ -334,7 +334,6 @@ New tests in: `tests/dom/llm-dom-extractor-consensus.test.ts`
 - [x] Strict types
 
 ```markdown
-
 ## Code Review Process
 
 ### What to Expect
@@ -357,6 +356,7 @@ New tests in: `tests/dom/llm-dom-extractor-consensus.test.ts`
 ### Tips for Smooth Reviews
 
 ✅ **Do**:
+
 - Keep PRs focused on one thing
 - Break large changes into multiple PRs
 - Add tests for all changes
@@ -365,6 +365,7 @@ New tests in: `tests/dom/llm-dom-extractor-consensus.test.ts`
 - Thank reviewers
 
 ❌ **Don't**:
+
 - Make huge PRs (>500 lines)
 - Change unrelated code
 - Skip tests
