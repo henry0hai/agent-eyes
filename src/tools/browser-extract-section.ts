@@ -16,6 +16,7 @@ import { load } from "cheerio";
 import TurndownService from "turndown";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
 import { extractStructuredItems, type StructuredItem } from "../ai/page-analyzer.js";
+import { makeUrlsAbsolute } from "../utils/browser-helpers.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 
@@ -63,7 +64,8 @@ export function registerBrowserExtractSectionTool(server: McpServer, sessionMana
           }
         });
 
-        const freshHtml = await page.content();
+        const rawFreshHtml = await page.content();
+        const freshHtml = makeUrlsAbsolute(rawFreshHtml, url);
         const $fresh = load(freshHtml);
 
         const sections: Array<{

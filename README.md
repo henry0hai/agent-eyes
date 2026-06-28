@@ -144,6 +144,17 @@ Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
 - Cookies are saved when session manager closes
 - Profile name allows separate session histories per workflow/site
 
+### Avoiding Bot Detection & Human Verification
+
+Some websites employ aggressive bot detection (such as CAPTCHAs, Cloudflare walls, or login requirements). To prevent your agent from being blocked:
+
+1. **Warm the session**: Run the warming script to manually open a non-headless browser window:
+   ```bash
+   npm run warm-session
+   ```
+2. **Solve challenges manually**: Interact with the page (e.g. solve the CAPTCHA, log in, or accept cookies) in the opened browser window. This saves the verified session cookies to your persistent profile.
+3. **Run your agent**: The agent will automatically reuse these saved cookies on subsequent runs to bypass the verification check. Note that cookies and sessions expire over time, so you may need to run `npm run warm-session` again if the agent starts encountering bot blocks.
+
 ## Skill Management
 
 Agent Eye features a project-local skill caching system that maps CSS selectors to page structures to avoid redundant LLM page-analysis queries.

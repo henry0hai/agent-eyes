@@ -4,7 +4,7 @@ import type { SessionManager } from "../browser/session-manager.js";
 import { config } from "../config.js";
 import { optimizeDom } from "../dom/optimize-dom.js";
 import { getModelProfile, estimateTokens } from "../utils/tokenizer.js";
-import { waitForPageReady } from "../utils/browser-helpers.js";
+import { waitForPageReady, makeUrlsAbsolute } from "../utils/browser-helpers.js";
 
 const getContentInputSchema = z.object({
   format: z.enum(["simplified-html", "markdown"]).optional().default(config.content.defaultFormat),
@@ -56,7 +56,8 @@ export function registerBrowserGetContentTool(server: McpServer, sessionManager:
           }
         });
 
-        const html = await page.content();
+        const rawHtml = await page.content();
+        const html = makeUrlsAbsolute(rawHtml, page.url());
 
         const modelProfile = getModelProfile(args.model);
         const effectiveMaxChars = args.maxChars ?? modelProfile.recommendedMaxContent * 4;

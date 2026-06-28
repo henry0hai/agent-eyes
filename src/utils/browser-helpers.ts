@@ -1,4 +1,81 @@
 import type { Page } from "playwright";
+import { load } from "cheerio";
+
+/**
+ * Convert relative URLs (href, src, srcset and lazy-load attributes) in HTML to absolute URLs
+ */
+export function makeUrlsAbsolute(html: string, baseUrl: string): string {
+  if (!baseUrl) return html;
+  
+  const $ = load(html);
+
+  const resolveUrl = (ref: string | undefined | null): string | undefined => {
+    if (!ref) return undefined;
+    const trimmed = ref.trim();
+    if (!trimmed || trimmed.startsWith("javascript:") || trimmed.startsWith("#")) return undefined;
+    if (trimmed.startsWith("data:")) return undefined;
+    try {
+      return new URL(trimmed, baseUrl).href;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const resolveSrcset = (srcset: string): string => {
+    return srcset
+      .split(",")
+      .map((part) => {
+        const trimmedPart = part.trim();
+        const parts = trimmedPart.split(/\s+/);
+        if (parts[0]) {
+          const absolute = resolveUrl(parts[0]);
+          if (absolute) {
+            parts[0] = absolute;
+          }
+        }
+        return parts.join(" ");
+      })
+      .join(", ");
+  };
+
+  // Resolve hrefs
+  $("a[href]").each((_, el) => {
+    const href = $(el).attr("href");
+    const absolute = resolveUrl(href);
+    if (absolute) {
+      $(el).attr("href", absolute);
+    }
+  });
+
+  // Resolve srcs
+  $("[src]").each((_, el) => {
+    const src = $(el).attr("src");
+    const absolute = resolveUrl(src);
+    if (absolute) {
+      $(el).attr("src", absolute);
+    }
+  });
+
+  // Resolve lazy-load and srcset attributes
+  const lazyAttrs = ["data-src", "data-lazy-src", "data-original", "data-srcset", "srcset"];
+  for (const attr of lazyAttrs) {
+    $(`img[${attr}], [${attr}]`).each((_, el) => {
+      const val = $(el).attr(attr);
+      if (!val) return;
+      
+      if (attr === "srcset" || attr === "data-srcset") {
+        $(el).attr(attr, resolveSrcset(val));
+      } else {
+        const absolute = resolveUrl(val);
+        if (absolute) {
+          $(el).attr(attr, absolute);
+        }
+      }
+    });
+  }
+
+  return $.html();
+}
 
 /**
  * Wait for dynamic content to render before taking screenshot or reading DOM.

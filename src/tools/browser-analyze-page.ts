@@ -20,7 +20,7 @@ import {
   extractDomain,
 } from "../ai/page-analyzer.js";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
-import { waitForPageReady } from "../utils/browser-helpers.js";
+import { waitForPageReady, makeUrlsAbsolute } from "../utils/browser-helpers.js";
 import { load } from "cheerio";
 import { config } from "../config.js";
 
@@ -54,7 +54,8 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         await waitForPageReady(page, url);
         
         const domain = extractDomain(url);
-        const html = await page.content();
+        const rawHtml = await page.content();
+        const html = makeUrlsAbsolute(rawHtml, url);
         const title = await page.title();
         let refreshedFromCache = false;
         let staleCacheReason: string | undefined;

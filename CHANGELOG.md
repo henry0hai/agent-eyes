@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-06-28
+
+### Added
+
+- **Absolute URL Resolution (Root-Cause Fix for Relative/Broken Links)**
+  - Implemented a pre-processing `makeUrlsAbsolute` helper to convert all relative paths in `href`, `src`, `srcset`, and lazy-load attributes into absolute URLs before DOM optimization, page mapping, or section extraction.
+  - Added a comprehensive unit test suite in `tests/utils/browser-helpers.test.ts` verifying correct URL resolution for relative paths, image sources, srcsets, lazy-load targets, and protocol-relative links.
+
+### Fixed
+
+- Fixed the browser agent returning relative source URLs (e.g. `/article-slug.html`) or partial hostnames (e.g. `https://article-slug.html` with missing domain) by pre-resolving URLs immediately after fetching HTML from the active page.
+
 ## [1.1.0] - 2026-06-28
 
 ### Added
