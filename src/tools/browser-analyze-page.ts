@@ -19,6 +19,7 @@ import {
   extractDomain,
 } from "../ai/page-analyzer.js";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
+import { waitForPageReady } from "../utils/browser-helpers.js";
 
 const analyzePageInputSchema = z.object({
   /** Max chunks to process (default: 4 ≈ 4×8K=32K tokens of content analyzed) */
@@ -45,6 +46,10 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
       try {
         const page = sessionManager.getActivePage();
         const url = page.url();
+        
+        // Wait for page load and dynamic content (SPA hydration)
+        await waitForPageReady(page, url);
+        
         const domain = extractDomain(url);
         const html = await page.content();
         const title = await page.title();

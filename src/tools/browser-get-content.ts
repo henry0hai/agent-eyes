@@ -4,6 +4,7 @@ import type { SessionManager } from "../browser/session-manager.js";
 import { config } from "../config.js";
 import { optimizeDom } from "../dom/optimize-dom.js";
 import { getModelProfile, estimateTokens } from "../utils/tokenizer.js";
+import { waitForPageReady } from "../utils/browser-helpers.js";
 
 const getContentInputSchema = z.object({
   format: z.enum(["simplified-html", "markdown"]).optional().default(config.content.defaultFormat),
@@ -23,6 +24,9 @@ export function registerBrowserGetContentTool(server: McpServer, sessionManager:
     async (args) => {
       try {
         const page = sessionManager.getActivePage();
+        
+        // Wait for dynamic page content loading (SPA hydration)
+        await waitForPageReady(page, page.url());
 
         // Inject data-agent-id attributes in the live page DOM
         await page.evaluate(() => {

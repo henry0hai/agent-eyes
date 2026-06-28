@@ -72,6 +72,29 @@ const server = spawn('npm', ['run', 'start'], {
 // Read responses from server.stdout
 ```
 
+### `skill-cli.ts`
+
+**Purpose**: Command-line tool to manage learned domain skills stored locally in `./agent-skills/`.
+
+**What it demonstrates**:
+
+- Inspecting the skill cache (`list` and `show` commands)
+- Removing skills manually to force the agent to re-analyze pages on next run (`delete` command)
+- Refreshing instructions
+
+**Usage**:
+
+```bash
+# List all learned domain skills
+npx tsx examples/skill-cli.ts list
+
+# Show the pattern schema for vnexpress.net
+npx tsx examples/skill-cli.ts show vnexpress.net
+
+# Force re-learning for a domain by deleting its JSON pattern
+npx tsx examples/skill-cli.ts delete vnexpress.net
+```
+
 ## Building Your Own Integration
 
 ### Option 1: Stdio (Recommended for Local Use)

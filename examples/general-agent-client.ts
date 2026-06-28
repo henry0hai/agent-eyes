@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import { OllamaClient } from "../src/ai/ollama-client.js";
+import { jsonrepair } from "jsonrepair";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -43,38 +44,61 @@ console.log(`📸 Debug Screenshots: ${debugScreenshots ? "ENABLED" : "DISABLED"
 const SYSTEM_PROMPT = `You are a Smart Browser Agent that accomplishes goals through structured web browsing.
 
 You have access to these tools:
-1. browser_navigate: { "url": "https://..." }  — navigate to a URL
-2. browser_search: { "query": "..." }  — search engine query
+1. browser_navigate: { "url": "https://..." }  — navigate to a URL. The URL MUST be a complete, valid URL (no "..." or placeholders).
+2. browser_search: { "query": "...", "site": "youtube" | "current" }  — search engine query. Use site="youtube" to search within YouTube directly (returns video titles, URLs, channels, view counts). Use site="current" to search within the current site.
 3. browser_interact: { "action": "click"|"type"|"select"|"press", "target": "ID or selector", "value": "..." }  — interact with elements
 4. browser_get_content: {}  — get current page markdown content (full page, use sparingly)
 5. browser_screenshot: {}  — capture a screenshot
 6. browser_evaluate_js: { "script": "..." }  — run JavaScript on the page
 7. browser_analyze_page: { "maxChunks": 8 }  — analyze page structure, learn CSS selectors.
-8. browser_ocr_chunk: {} — SMART: use OCR to find visual text and DOM chunking to return element bounding boxes. Use this to find elements without relying on fragile CSS selectors.
+8. browser_ocr_chunk: { "region": { "x": 0, "y": 0, "width": 1920, "height": 200 } } — SMART: use OCR + semantic DOM chunking to read visual text and element bounding boxes. Use optional "region" to extract only a specific visual area. Great for reading video metadata, article stats, etc.
 9. browser_extract_section: { "selectors": [".css-selector"] }  — extract ONLY specific sections.
 10. complete: { "answer": "..." }  — finish and return the final answer
 
 WORKFLOW RULES:
 - When you use browser_search, the search results will be provided directly in the focused content. DO NOT call browser_analyze_page after browser_search.
-- To visit a link from search results, use browser_navigate with the URL. DO NOT use browser_interact to click search results.
+- To visit a link from search results, use browser_navigate with the URL from the results. NEVER invent or guess URLs — only use URLs provided in search results.
 - After navigating to a new non-search page → ALWAYS call browser_analyze_page OR browser_ocr_chunk first to understand the page structure.
 - browser_analyze_page returns: pageType, contentSelectors, focusedContent (already extracted!), overallSummary.
-- browser_ocr_chunk returns: visual OCR text and dom chunks with coordinates.
+- browser_ocr_chunk returns: visual OCR text and semantic dom chunks with text, coordinates, and selectors.
 - If focusedContent from browser_analyze_page has enough info → use it directly, don't call more tools.
+- OCR FALLBACK: If browser_analyze_page returns less than 1000 chars of focusedContent on a page that should have visible content, try browser_ocr_chunk as a fallback — it reads text directly from the rendered screen.
 - For subsequent reads of the same page → use browser_extract_section with the learned selectors.
 - Collect data incrementally; when you have all required data → call complete.
 - NEVER call browser_get_content or browser_analyze_page more than once per page visit without navigating.
+- STRICT COMPLETENESS: If the goal specifies a number of items (e.g., "10 news", "5 benchmarks"), you MUST list exactly that number of items in your final answer. Do not truncate, omit, or stop early. If the current focused content contains fewer items, use browser_extract_section or navigate to find more items before calling complete.
+
+YOUTUBE TIPS:
+- If the goal mentions YouTube or you need to find a YouTube video, use browser_search with site="youtube" to search directly on YouTube. This returns video URLs you can navigate to.
+- On a YouTube watch page, browser_analyze_page or browser_ocr_chunk will capture view count, likes, description, and release date from the metadata area.
+- NEVER navigate to a YouTube URL that you invented — always use URLs from search results.
 
 Respond ONLY with JSON (no markdown fences, no preamble):
 {
   "reasoning": "brief explanation",
   "action": "tool_name",
-  "arguments": { ... }
-}`;
+  "arguments": { ... },
+  "remember": ["fact 1 to remember", "fact 2 to remember"] // optional list of facts to save in long-term memory
+}
+
+MEMORY RULES:
+- Use the "remember" array to store key facts (like article summaries, metrics, values) you have discovered.
+- These facts are preserved in "Collected Data So Far" across all future steps, even if you navigate or reset the page view.
+- This lets you gather N items (e.g. 10 news) incrementally: search/read, remember some facts, then find more and remember those, until you have all N.
+- When you have enough facts stored in memory to fulfill the goal, call complete and use them to construct your answer.`;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function escapeUnescapedQuotesInStringValues(jsonStr: string): string {
+  const regex = /:\s*"([\s\S]*?)"\s*(?=,\s*"[a-zA-Z0-9_-]+"\s*:|\s*\}\s*,\s*"|\s*\}\s*\}|\s*\}$)/g;
+  return jsonStr.replace(regex, (match, content) => {
+    // Escape any double quotes in content that are not already escaped
+    const escapedContent = content.replace(/(?<!\\)"/g, '\\"');
+    return ': "' + escapedContent + '"';
+  });
+}
 
 function cleanAndParseJson(raw: string): any {
   let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
@@ -85,27 +109,45 @@ function cleanAndParseJson(raw: string): any {
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    throw new Error(`No JSON found in: ${raw}`);
+    throw new Error(`No JSON found in raw text`);
   }
   
   let jsonSubStr = cleaned.slice(firstBrace, lastBrace + 1);
   
-  // Escape raw control characters (like literal tabs or newlines) inside JSON string values
-  jsonSubStr = jsonSubStr.replace(/"(?:\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"/g, (match) => {
-    return match.replace(/[\x00-\x1f]/g, (ch) => {
-      switch (ch) {
-        case "\b": return "\\b";
-        case "\t": return "\\t";
-        case "\n": return "\\n";
-        case "\f": return "\\f";
-        case "\r": return "\\r";
-        default:
-          return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
+  // Apply regex-based unescaped quote escaper first
+  jsonSubStr = escapeUnescapedQuotesInStringValues(jsonSubStr);
+  
+  // 1. Try standard JSON parse
+  try {
+    return JSON.parse(jsonSubStr);
+  } catch (e1) {
+    // 2. Try parsing with jsonrepair (fixes trailing commas, truncated brackets, single quotes)
+    try {
+      const repaired = jsonrepair(jsonSubStr);
+      return JSON.parse(repaired);
+    } catch (e2) {
+      // 3. Fallback to escaping raw control characters
+      try {
+        let escaped = jsonSubStr.replace(/"(?:\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"/g, (match) => {
+          return match.replace(/[\x00-\x1f]/g, (ch) => {
+            switch (ch) {
+              case "\b": return "\\b";
+              case "\t": return "\\t";
+              case "\n": return "\\n";
+              case "\f": return "\\f";
+              case "\r": return "\\r";
+              default:
+                return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
+            }
+          });
+        });
+        const repairedEscaped = jsonrepair(escaped);
+        return JSON.parse(repairedEscaped);
+      } catch (e3: any) {
+        throw new Error(`JSON repair failed. Raw error: ${e3.message}`);
       }
-    });
-  });
-
-  return JSON.parse(jsonSubStr);
+    }
+  }
 }
 
 async function callTool(
@@ -161,7 +203,7 @@ function buildPrompt(state: AgentState, step: number): string {
     .join("\n") || "No actions yet.";
 
   const collected = state.collectedData.length > 0
-    ? `\nCollected Data So Far (${state.collectedData.length} items):\n${state.collectedData.slice(-8).join("\n")}`
+    ? `\nCollected Data So Far (${state.collectedData.length} items):\n${state.collectedData.map((d, i) => `${i + 1}. ${d}`).join("\n")}`
     : "";
 
   const pageContext = state.overallSummary
@@ -169,7 +211,7 @@ function buildPrompt(state: AgentState, step: number): string {
     : `Current URL: ${state.currentUrl}`;
 
   const focusedBlock = state.focusedContent
-    ? `\nFocused Page Content:\n${state.focusedContent.slice(0, 12000)}`
+    ? `\nFocused Page Content:\n${state.focusedContent.slice(0, 25000)}`
     : "";
 
   const dateStr = new Date().toLocaleDateString("en-US", {
@@ -239,20 +281,54 @@ async function runAgent() {
         system: SYSTEM_PROMPT,
         prompt,
         temperature: 0.1,
+        format: "json",
       });
 
       let decision: any;
       try {
         decision = cleanAndParseJson(responseText);
-      } catch {
-        console.warn("⚠️ JSON parse failed, retrying...");
-        responseText = await ollama.generate({
-          model,
-          system: `Output ONLY JSON: { "reasoning": "...", "action": "...", "arguments": {} }`,
-          prompt: `Re-format this as clean JSON:\n${responseText}`,
-          temperature: 0.0,
-        });
-        decision = cleanAndParseJson(responseText);
+      } catch (err: any) {
+        console.warn(`⚠️ First JSON parse attempt failed: ${err.message}`);
+        // Ensure folder exists and log the raw string
+        const failDir = path.join(repoRoot, "debug-json-failures");
+        if (!fs.existsSync(failDir)) fs.mkdirSync(failDir, { recursive: true });
+        const logPath1 = path.join(failDir, `step-${step}-attempt-1.txt`);
+        fs.writeFileSync(logPath1, responseText, "utf8");
+        console.warn(`📝 Raw response saved to: debug-json-failures/step-${step}-attempt-1.txt`);
+
+        console.warn("🔄 Retrying to re-format response with local model...");
+        try {
+          responseText = await ollama.generate({
+            model,
+            system: `You are a JSON repair tool. You must ONLY output a valid JSON object matching the exact action schema: { "reasoning": "...", "action": "...", "arguments": {} }. Maintain the exact action and arguments from the input, but fix any JSON syntax errors (like unescaped quotes or missing braces). DO NOT invent new action names like "reformat" under any circumstances.`,
+            prompt: `Re-format this as clean JSON, keeping the original action and reasoning:\n${responseText}`,
+            temperature: 0.0,
+            format: "json",
+          });
+          decision = cleanAndParseJson(responseText);
+        } catch (retryErr: any) {
+          const logPath2 = path.join(failDir, `step-${step}-attempt-2.txt`);
+          fs.writeFileSync(logPath2, responseText, "utf8");
+          console.error(`❌ Second JSON parse attempt failed: ${retryErr.message}`);
+          console.error(`📝 Raw retry response saved to: debug-json-failures/step-${step}-attempt-2.txt`);
+          throw retryErr; // crash or handle higher up
+        }
+      }
+
+      // Normalization: if action is "complete" and answer is at root, move it to arguments
+      if (decision.action === "complete" && decision.answer && !decision.arguments?.answer) {
+        decision.arguments = { ...decision.arguments, answer: decision.answer };
+      }
+
+      // Record remembered facts into state memory
+      if (Array.isArray(decision.remember)) {
+        for (const fact of decision.remember) {
+          const trimmed = String(fact).trim();
+          if (trimmed && !state.collectedData.includes(trimmed)) {
+            state.collectedData.push(trimmed);
+          }
+        }
+        console.log(`🧠 Stored ${decision.remember.length} facts in memory. Total: ${state.collectedData.length}`);
       }
 
       console.log(`👉 ${decision.reasoning}`);
@@ -268,15 +344,48 @@ async function runAgent() {
         break;
       }
 
-      // --- Execute tool ---
-      console.log(`📞 Calling ${decision.action}...`);
+      // --- URL validation guard ---
       let resultText = "";
-      // browser_analyze_page involves many LLM calls — give it up to 10 minutes
-      const toolTimeout = decision.action === "browser_analyze_page" ? 600_000 : 60_000;
-      try {
-        resultText = await callTool(client, decision.action, decision.arguments || {}, toolTimeout);
-      } catch (err: any) {
-        resultText = `Tool error: ${err.message}`;
+      if (decision.action === "browser_navigate" && decision.arguments?.url) {
+        const navUrl = decision.arguments.url as string;
+        // Block obvious hallucinations: ..., <URL>, {URL}, etc.
+        const invalidPatterns = /\.{3}|<|>|\[URL\]|\{|\}/;
+        if (invalidPatterns.test(navUrl) || navUrl.includes("watch?v=...")) {
+          console.warn(`⚠️ Invalid/hallucinated URL detected: "${navUrl}". Skipping navigate.`);
+          resultText = `Error: Invalid URL "${navUrl}" — do not invent URLs. Use browser_search to find real URLs first.`;
+          state.history.push({ step, action: decision.action, result: resultText });
+          console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
+          await captureDebugScreenshot(client, step, decision.action);
+          continue;
+        }
+      }
+
+      // --- Execute tool ---
+      const validTools = [
+        "browser_navigate",
+        "browser_search",
+        "browser_interact",
+        "browser_get_content",
+        "browser_screenshot",
+        "browser_evaluate_js",
+        "browser_analyze_page",
+        "browser_ocr_chunk",
+        "browser_extract_section",
+        "complete"
+      ];
+
+      if (!validTools.includes(decision.action)) {
+        console.warn(`⚠️ Hallucinated tool detected: "${decision.action}". Returning guidance to model.`);
+        resultText = `Error: Tool "${decision.action}" does not exist. You must ONLY call one of the following valid tools: ${validTools.join(", ")}. If you have the answer and want to finish, use "complete" with the "answer" argument.`;
+      } else {
+        console.log(`📞 Calling ${decision.action}...`);
+        // browser_analyze_page involves many LLM calls — give it up to 10 minutes
+        const toolTimeout = decision.action === "browser_analyze_page" ? 600_000 : 60_000;
+        try {
+          resultText = await callTool(client, decision.action, decision.arguments || {}, toolTimeout);
+        } catch (err: any) {
+          resultText = `Tool error: ${err.message}`;
+        }
       }
 
       // --- Parse results and update state ---

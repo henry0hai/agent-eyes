@@ -11,6 +11,7 @@ export interface OllamaGenerateOptions {
   temperature?: number;
   top_k?: number;
   top_p?: number;
+  format?: "json";
 }
 
 export interface OllamaGenerateResponse {
@@ -58,6 +59,7 @@ export class OllamaClient {
           temperature: options.temperature ?? 0.7,
           top_k: options.top_k ?? 40,
           top_p: options.top_p ?? 0.9,
+          format: options.format,
         }),
       });
 

@@ -151,20 +151,22 @@ const PAGE_MAP_SYSTEM = `You are a web page structure analyst. Extract CSS selec
 
 Output ONLY a JSON object — no explanation, no markdown, no comments, no preamble:
 {
-  "pageType": "news-feed" | "article" | "search-results" | "form" | "other",
+  "pageType": "news-feed" | "article" | "search-results" | "form" | "video-page" | "other",
   "sections": [
-    { "name": "articles", "selector": ".list-news-subfolder", "description": "Main article list", "priority": "high" }
+    { "name": "articles", "selector": ".list-news-subfolder", "description": "Main article list", "priority": "high" },
+    { "name": "video-metadata", "selector": "ytd-watch-metadata", "description": "YouTube video details area", "priority": "high" }
   ],
-  "contentSelectors": [".list-news-subfolder", "article.item-news"],
+  "contentSelectors": [".list-news-subfolder", "article.item-news", "ytd-watch-metadata", "#primary", "#watch7-content"],
   "noiseSelectors": ["nav", "footer", ".ads", ".banner"],
   "overallSummary": "one sentence summary"
 }
 
 CRITICAL RULES for CSS selectors (contentSelectors and noiseSelectors):
 - Each value MUST be a valid CSS selector: a tag name, class (.classname), ID (#id), or combination
-- VALID examples: ".article-list", "article", "#main", ".item-news", "div.content", "section.news"
+- VALID examples: ".article-list", "article", "#main", ".item-news", "div.content", "ytd-watch-metadata", "#primary"
 - INVALID — NEVER use: comments like "/* ... */", plain English descriptions, empty strings
 - If you see class names like "list-news-subfolder" in the summaries, use ".list-news-subfolder"
+- If you see layout wrappers like "ytd-watch-metadata" or "#primary" for videos, use them
 - If you cannot identify real CSS selectors, use empty arrays: [] 
 - Do NOT guess. Only include selectors you actually saw mentioned in the summaries.`;
 
@@ -304,6 +306,50 @@ export function extractDomain(url: string): string {
  * and return the top candidates. Also adds well-known generic selectors for common page types.
  */
 export function extractHeuristicSelectors(chunks: PageChunk[], url: string): string[] {
+  const domain = extractDomain(url);
+  
+  // Specific fallback for YouTube — path-aware selectors
+  if (domain.includes("youtube.com") || domain.includes("youtu.be")) {
+    let urlPath = "/";
+    try { urlPath = new URL(url).pathname; } catch { /* ignore */ }
+
+    if (urlPath.startsWith("/watch")) {
+      // Video watch page — metadata, description, comments
+      return [
+        "ytd-watch-metadata",
+        "#primary",
+        "#watch7-content",
+        "ytd-video-primary-info-renderer",
+        "ytd-video-secondary-info-renderer",
+        "#watch-description-text",
+        "#title",
+      ];
+    } else if (urlPath.startsWith("/results")) {
+      // Search results page
+      return [
+        "ytd-video-renderer",
+        "#contents",
+        "ytd-search",
+        "ytd-item-section-renderer",
+      ];
+    } else if (urlPath.startsWith("/playlist")) {
+      // Playlist page
+      return [
+        "ytd-playlist-video-list-renderer",
+        "#contents",
+        "ytd-playlist-header-renderer",
+      ];
+    } else {
+      // Homepage or other pages — generic YouTube layout
+      return [
+        "ytd-rich-grid-renderer",
+        "#contents",
+        "ytd-rich-item-renderer",
+        "#primary",
+      ];
+    }
+  }
+
   const classPattern = /\.([\w-]+(?:[\w-]+)*)/g;
   const candidates = new Map<string, number>();
 

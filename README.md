@@ -139,6 +139,37 @@ Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
 - Cookies are saved when session manager closes
 - Profile name allows separate session histories per workflow/site
 
+## Skill Management
+
+Agent Eye features a project-local skill caching system that maps CSS selectors to page structures to avoid redundant LLM page-analysis queries.
+
+### 1. How Skills Are Learned & Saved
+- When the agent visits a page and calls the `browser_analyze_page` tool, the system checks if a matching skill pattern already exists.
+- If no skill exists, the tool splits the page into chunks, summarizes them using the local LLM, and builds a structural `PageMap` (identifying main content vs noise selectors).
+- This `PageMap` is automatically saved as a JSON skill file under the local `./agent-skills/<domain>.json` directory.
+- Consecutive page loads on the same domain increments the `successCount` of the skill.
+
+### 2. Matching and URL Routing
+- Skill matching is entirely **URL-driven** (not prompt-driven).
+- When a page is analyzed, the system extracts the domain and matches specific path patterns using the first two directory segments (e.g., `vnexpress.net/the-thao`).
+- If no exact path-level pattern matches the current URL, the system falls back to the top-level domain pattern (`vnexpress.net`).
+
+### 3. Managing Skills via CLI
+You can inspect, refresh, or remove learned domain skills using the Skill CLI:
+
+```bash
+# List all learned domain skills
+npx tsx examples/skill-cli.ts list
+
+# View the full JSON pattern for a specific domain
+npx tsx examples/skill-cli.ts show vnexpress.net
+
+# Delete a skill (forces the agent to re-analyze page structure on next visit)
+npx tsx examples/skill-cli.ts delete vnexpress.net
+```
+
+Alternatively, you can force the agent to overwrite an existing skill dynamically by calling `browser_analyze_page` with the `"forceReanalyze": true` argument.
+
 ## Security & Quality
 
 **Code Quality**:
