@@ -3,6 +3,7 @@ dist/
 .playwright/
 test-screenshots/
 debug-screenshots/
+debug-json-failures/
 
 # environment files
 .env
