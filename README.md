@@ -1,6 +1,6 @@
 # Agent Eye
 
-Agent Eye is an MCP server that wraps Playwright and exposes browser tools for local AI agents. Features intelligent LLM-based DOM extraction with multi-pass reconciliation, consensus voting, DOM caching, and field-specific confidence thresholds.
+Give AI agents eyes on the web. Agent Eye is an MCP server that wraps Playwright for local browser search, navigation, extraction, and interaction. It features intelligent LLM-based DOM extraction with multi-pass reconciliation, consensus voting, DOM caching, and field-specific confidence thresholds.
 
 ## What Is Implemented
 
