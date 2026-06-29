@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-06-29
+
+### Added
+
+- **Pre-Flight Goal Planning Flow (`ai_plan_goal`)**
+  - Integrated a new structured pre-flight planning step using the `GoalPlanner` before the browser step loop begins. The model spelling-corrects goals, extracts relevant entities, picks a deterministic strategy (e.g. `search-first`), and decomposes the goal into sequential sub-tasks with criteria and step budgets.
+
+- **Live DOM Tree Builder with BFS/DFS Support**
+  - Implemented `DOMTreeBuilder` in `src/dom/dom-tree-builder.ts` to construct a simplified, lightweight model of the active browser DOM.
+  - Added Breadth-First Search (`bfs`) and Depth-First Search (`dfs`) traversal support to enable structured level-order scanning of DOM interactive targets.
+
+- **LLM Parse Recovery with Dynamic Context Pruning**
+  - Implemented a 3-attempt generation retry loop in `general-agent-client.ts` to handle malformed LLM responses or JSON parsing errors.
+  - Added dynamic context pruning on retry: truncates `focusedContent` to 2000 characters, prunes execution history to the last 2 steps, and caps the collected memory list to the 20 most recent facts to optimize context window usage.
+  - Added auto-logging of failed raw LLM responses to the `debug-json-failures/` directory on final failure to assist in model evaluation.
+
+- **Chunked Answer Builder for Unlimited Final Output Length (`ChunkedAnswerBuilder`)**
+  - Added `ChunkedAnswerBuilder` in `src/ai/chunked-answer-builder.ts` to write final responses in sequential batches rather than a single LLM call.
+  - Generates summaries in batches of N (e.g. 5) items at a time, keeping both input prompt and output predict budgets small.
+  - Bypasses local model token limits (`num_predict`) and prevents silent truncation during long summaries or list generation, allowing arbitrarily long output generation.
+
+### Changed
+
+- **Ollama Runtime Stability and Memory Behavior**
+  - Standardized runtime config around a shared context window (`OLLAMA_NUM_CTX`) to prevent duplicate model instances caused by mixed `num_ctx` values.
+  - Added model warm retention support via `OLLAMA_KEEP_ALIVE` for smoother back-to-back planner/chunked-answer calls.
+
+- **Selector Resolution Normalization**
+  - Added attribute selector resolution normalization in `resolveSelector` to intercept hallucinated absolute URLs (e.g. `[href="https://..."]`) and convert them back to relative contains matches (`[href*='/...']`).
+
+- **Tool Execution Stability & Sub-task Advance Guard**
+  - Gated the `advance_subtask` trigger in `general-agent-client.ts` behind `toolSucceeded` checks so failed actions (such as failed navigation or 0-element clicks) do not blindly advance agent plan state.
+
+- **Robust Eval Parser & Test Verification**
+  - Updated `parseNumberedItemsWithUrl` in `agent-eval.test.ts` to use a split-based line parser, bypassing lookahead regex bugs under multiline search/extraction targets.
+  - Added full carriage return (`\r?\n`) support to match blocks reliably under varying Vitest/TTY test environments.
+
+### Documentation
+
+- Updated `.env.example`, `.env`, `README.md`, `DEVELOPMENT.md`, `ARCHITECTURE.md`, `TROUBLESHOOTING.md`, and `examples/README.md` with the new Ollama runtime settings and operational guidance.
+
 ## [1.1.1] - 2026-06-28
 
 ### Added

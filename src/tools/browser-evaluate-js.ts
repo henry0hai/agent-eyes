@@ -12,7 +12,7 @@ const evaluateInputSchema = z
   .superRefine((value, ctx) => {
     if (!value.restricted && !value.unsafe) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "unsafe=true required when restricted=false",
         path: ["unsafe"],
       });
@@ -49,7 +49,7 @@ export function registerBrowserEvaluateJsTool(server: McpServer, sessionManager:
         const result = await page.evaluate(
           ({ script, restricted }) => {
             if (!restricted) {
-              const fn = new Function(script);
+              const fn = new Function(`return (async () => { ${script} })();`);
               return fn();
             }
 
@@ -67,8 +67,6 @@ export function registerBrowserEvaluateJsTool(server: McpServer, sessionManager:
               window: new Proxy(window, {
                 get(target, prop) {
                   const blockedApis = [
-                    "fetch",
-                    "XMLHttpRequest",
                     "WebSocket",
                     "EventSource",
                     "localStorage",
@@ -86,7 +84,7 @@ export function registerBrowserEvaluateJsTool(server: McpServer, sessionManager:
             const wrappedFunction = new Function(
               "sandbox",
               `with (sandbox) {
-                const execute = () => {
+                const execute = async () => {
                   ${script}
                 };
                 return execute();

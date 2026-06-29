@@ -27,10 +27,10 @@ Agent Eyes is an MCP server that combines Playwright browser automation with LLM
 │  │    Orchestration & Extraction Logic                  │   │
 │  │                                                      │   │
 │  │  ┌──────────────────────────────────────────────┐    │   │
-│  │  │ AI Orchestrator (src/ai/)                    │    │   │
-│  │  │ • Decision-making loop                       │    │   │
-│  │  │ • Action history tracking                    │    │   │
-│  │  │ • LLM coordination                           │    │   │
+│  │  │ AI Orchestrator & Planner (src/ai/)          │    │   │
+│  │  │ • GoalPlanner (pre-flight strategy/subtasks) │    │   │
+│  │  │ • Decision-making loop (subtask-driven)      │    │   │
+│  │  │ • Action history & memory tracking           │    │   │
 │  │  └──────────────────────────────────────────────┘    │   │
 │  │                                                      │   │
 │  │  ┌──────────────────────────────────────────────┐    │   │
@@ -107,8 +107,16 @@ Coordinates high-level tasks by making decisions and executing actions in sequen
 #### `ollama-client.ts`
 
 - Wrapper around Ollama HTTP API
-- Handles model loading, token limits, timeout
+- Enforces one shared `num_ctx` per process (avoids duplicate model instances)
+- Supports `keep_alive` to keep models warm between rapid calls
 - Returns structured LLM responses
+
+#### `goal-planner.ts`
+
+- Runs pre-flight planning before the main browser step-loop.
+- Sanitizes the goal and extracts key entities.
+- Selects the high-level browsing strategy (e.g. `search-first`, `direct-navigate`).
+- Decomposes the goal into sequential sub-tasks, each with success criteria, suggested tools, and step budgets.
 
 #### `workflow-orchestrator.ts`
 
@@ -124,17 +132,21 @@ Coordinates high-level tasks by making decisions and executing actions in sequen
 ```txt
 Goal + Context
     ↓
+[Pre-Flight Plan] → Run GoalPlanner to create a structured GoalPlan (SubTasks, Strategy)
+    ↓
 Get page state (URL, content, form fields, etc.)
     ↓
-Query Ollama: "What should I do next?"
+Query Ollama: "What should I do next to fulfill the active sub-task?"
     ↓
 Parse response for action (navigate, click, extract, etc.)
     ↓
-Execute action via browser tool
+Execute action via browser tool (and check for success)
     ↓
 Append to history
     ↓
-Loop until goal met or maxSteps exceeded
+Check success criteria: Advance sub-task index if met and action succeeded
+    ↓
+Loop until final sub-task completed or maxSteps/budget exceeded
     ↓
 Return result + history + confidence scores
 ```
@@ -383,6 +395,8 @@ AGENT_EYE_PROFILE_ROOT=~/.agent-eye
 # LLM
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=gemma4:e4b-it-q4_K_M
+OLLAMA_NUM_CTX=16384
+OLLAMA_KEEP_ALIVE=10m
 
 # Security
 DOMAIN_ALLOWLIST=*

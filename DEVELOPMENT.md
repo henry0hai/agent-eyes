@@ -19,7 +19,8 @@ npm install
 npx playwright install chromium
 
 # 3. Copy environment file
-cp .env.example .env
+cp .env.sample .env
+# or: cp .env.example .env
 
 # 4. Update .env with your settings (especially Ollama)
 ```
@@ -31,8 +32,12 @@ cp .env.example .env
 ```bash
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=gemma4:e4b-it-q4_K_M  # Or your installed model
+OLLAMA_NUM_CTX=16384  # Shared context for all calls in this process
+OLLAMA_KEEP_ALIVE=10m  # Keep model warm between rapid calls
 RUN_LIVE_AI_ORCHESTRATOR_TEST=true  # Enable live AI tests
 ```
+
+Important: keep `OLLAMA_NUM_CTX` consistent. Mixing context sizes can cause Ollama to load duplicate instances of the same model and spike memory usage.
 
 **Optional**:
 
@@ -41,7 +46,7 @@ AGENT_EYE_HEADLESS=false    # See browser window during tests
 AGENT_EYE_NAV_TIMEOUT_MS=60000  # Longer timeouts for debugging
 ```
 
-See [.env.example](.env.example) for all options.
+See [.env.sample](.env.sample) or [.env.example](.env.example) for all options.
 
 ## Running the Server
 

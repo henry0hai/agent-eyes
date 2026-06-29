@@ -7,6 +7,7 @@ Give AI agents eyes on the web. Agent Eye is an MCP server that wraps Playwright
 - Browser navigation with persistent or incognito modes
 - Search, interact, screenshot, content extraction, JS evaluation tools
 - **5-Phase LLM-based DOM extraction** (chunking, reconciliation, consensus voting, caching, field thresholds)
+- **Goal Planner preamble** — sanitizes the user goal, extracts entities, selects a browsing strategy, and decomposes into atomic sub-tasks before the step loop starts
 - AI workflow orchestration tool powered by Ollama
 - Session persistence with cookie save/load per profile
 - Domain allowlist/denylist checks
@@ -37,7 +38,8 @@ npx playwright install chromium
 1. Configure environment
 
 ```bash
-cp .env.example .env
+cp .env.sample .env
+# or: cp .env.example .env
 ```
 
 ## Run
@@ -84,11 +86,15 @@ Ollama:
 
 - OLLAMA_BASE_URL=<http://localhost:11434>
 - OLLAMA_MODEL=gemma4:e4b-it-q4_K_M
+- OLLAMA_NUM_CTX=16384 (shared across all calls)
+- OLLAMA_KEEP_ALIVE=10m
 
 Recommended with your local model:
 
 - Keep AGENT_EYE_MODEL=default
 - Set OLLAMA_MODEL to your installed model tag (for example gemma4:e4b-it-q4_K_M)
+- Keep OLLAMA_NUM_CTX stable for all calls to prevent duplicate model instances in memory
+- Use OLLAMA_KEEP_ALIVE=10m (or higher) for smoother multi-step and chunked-answer runs
 
 Note: OLLAMA_MODEL from .env is loaded automatically because src/index.ts imports dotenv/config before server startup.
 
@@ -104,10 +110,13 @@ Note: OLLAMA_MODEL from .env is loaded automatically because src/index.ts import
 - browser_extract_section (token-efficient targeted extraction)
 - browser_ocr_chunk (visual fallback when selector extraction is weak)
 - ai_orchestrate_workflow
+- **ai_plan_goal** — pre-flight goal planner: sanitize → extract entities → select strategy → decompose into sub-tasks
 
 ## AI Orchestration
 
-ai_orchestrate_workflow accepts a high-level goal and lets the orchestrator decide next actions step-by-step. Built-in extraction uses 5-phase LLM system:
+### ai_orchestrate_workflow
+
+Accepts a high-level goal and drives a deterministic YouTube-metadata extraction workflow. Built-in 5-phase LLM extraction:
 
 - **Phase 1**: Chunked per-field extraction with confidence scoring
 - **Phase 2**: Global reconciliation pass for conflict resolution
@@ -117,24 +126,34 @@ ai_orchestrate_workflow accepts a high-level goal and lets the orchestrator deci
 
 See [EXTRACTION_PHASES.md](EXTRACTION_PHASES.md) for detailed architecture.
 
-Input:
+Input: `goal`, `context`, `maxSteps`, `model`  
+Output: `success`, `steps_executed`, `history`, `result`, `error`
 
-- goal (required)
-- context (optional)
-- maxSteps (optional)
-- model (optional; defaults to OLLAMA_MODEL then gemma4:e4b-it-q4_K_M)
+Use cases: [AI_ORCHESTRATION_USE_CASES.md](AI_ORCHESTRATION_USE_CASES.md)
 
-Output:
+### ai_plan_goal — Goal Planner
 
-- success
-- steps_executed
-- history of chosen actions
-- result object
-- error (when present)
+Runs before the browser step loop to reduce per-step LLM pressure on local 9B-class models. Makes three focused LLM calls:
 
-Use cases and integration guidance:
+1. **Sanitize** — correct spelling/grammar in the raw goal; extract entities (`movies`, `cinemas`, `cities`, `dateRange`)
+2. **Strategy** — choose one of four strategies: `movie-first`, `location-first`, `search-first`, `direct-navigate`
+3. **Decompose** — emit ordered `SubTask[]` with `stepBudget`, `successCriteria`, `suggestedTools`
 
-- [AI_ORCHESTRATION_USE_CASES.md](AI_ORCHESTRATION_USE_CASES.md)
+Step budget scale:
+
+| Budget | Meaning                                           |
+| ------ | ------------------------------------------------- |
+| 1      | Compile / summarize data already in memory        |
+| 2      | Navigate to a known URL or single click           |
+| 3      | Navigate + analyze page structure                 |
+| 4      | Interact with a dynamic widget + read AJAX result |
+| 5      | Iterate over 3–5 pages or a complex widget        |
+| 6      | Iterate over 6–10 pages (e.g., 10 article visits) |
+| 7      | Complex multi-step workflow with retries          |
+| 8      | Long iterative data collection (>10 pages)        |
+
+Input: `goal`, `model`, `allowPreflightSearch`, `replanCount`, `completedSubTaskIds`  
+Output: `GoalPlan` — `sanitizedGoal`, `entities`, `strategy`, `strategyRationale`, `subTasks[]`
 
 ## Session Persistence
 
@@ -220,21 +239,50 @@ Alternatively, you can force the agent to overwrite an existing skill dynamicall
 - Optional domain security blocks navigation to disallowed domains
 - Memory guard blocks new navigations when critical threshold is reached
 
-## Integration Tests
+## Tests
 
-Relevant integration coverage:
+### Unit & Integration Tests
 
-- tests/integration/browser-tools.test.ts
-- tests/integration/huntrix-golden-e2e.test.ts
-- tests/integration/ai-orchestrator-live.test.ts
-- tests/integration/ai-orchestrate-mcp-client.test.ts
-- tests/integration/youtube-search.test.ts
+```bash
+npm run test
+```
 
-The integration tests validate:
+Relevant test files:
 
-- ai-orchestrator-live: High-level prompt execution with JSON extraction (requires Ollama; opt in via `RUN_LIVE_AI_ORCHESTRATOR_TEST=true`)
-- browser-tools: Screenshot waits for dynamic content (YouTube SPA hydration)
-- dom extraction: 5-phase system (chunking, reconciliation, consensus, caching, thresholds)
+- `tests/ai/goal-planner.test.ts` — GoalPlanner unit tests (12 tests, all mocked, no Ollama required)
+- `tests/ai/skill-manager-matching.test.ts` — URL-aware skill matching
+- `tests/ai/page-analyzer-dom.test.ts` — DOM candidate selector extraction
+- `tests/ai/structured-items.test.ts` — structured item extraction with lazy-load images
+- `tests/dom/llm-dom-extractor-phases.test.ts` — 5-phase DOM extraction (16 tests)
+- `tests/integration/browser-tools.test.ts` — screenshot SPA hydration
+- `tests/integration/huntrix-golden-e2e.test.ts` — YouTube metadata end-to-end
+- `tests/integration/ai-orchestrator-live.test.ts` — live Ollama orchestration (opt in: `RUN_LIVE_AI_ORCHESTRATOR_TEST=true`)
+
+### Eval Tests (README 3.1–3.5)
+
+End-to-end behavioral tests that spawn the full `general-agent-client.ts` loop and assert the output matches the README examples. Require Ollama + network access.
+
+```bash
+# Run all eval scenarios (CNN, YouTube, OpenAI/Claude, Alphaus, Lynk & Co)
+RUN_EVAL_TESTS=true npx vitest run tests/eval/agent-eval.test.ts
+
+# Run a single scenario
+RUN_EVAL_TESTS=true npx vitest run tests/eval/agent-eval.test.ts -t "3.1"
+
+# Use a different model
+RUN_EVAL_TESTS=true OLLAMA_MODEL=llama3:8b npx vitest run tests/eval/agent-eval.test.ts
+```
+
+Covered scenarios:
+
+| Test        | Goal                    | Pass criteria                                                          |
+| ----------- | ----------------------- | ---------------------------------------------------------------------- |
+| **3.1**     | CNN 10 news             | ≥10 numbered items, contains `cnn.com` URL                             |
+| **3.2**     | YouTube Golden metadata | Answer mentions views and/or release date                              |
+| **3.3**     | OpenAI vs Claude        | Mentions OpenAI/GPT and Claude/Anthropic                               |
+| **3.4**     | Alphaus Cloud info      | Contains company name + a product name                                 |
+| **3.5**     | Lynk & Co 08 HCMC price | Contains car name + a VND/price value                                  |
+| **Planner** | VnExpress 10 news       | Planner ran, ≥2 sub-tasks, answer >80 chars, no hallucinated selectors |
 
 ## Client Integration & Production Simulation
 
@@ -245,7 +293,9 @@ For general browser automation goals, you should drive the browser step-by-step 
 We provide a production-ready simulation client script in [examples/general-agent-client.ts](examples/general-agent-client.ts) that demonstrates how to:
 
 - Connect to the `agent-eyes` MCP server over stdio transport.
-- Query a local Ollama model (e.g. `gemma4:e4b-it-q4_K_M`) using simplified HTML context and action history.
+- Run the **GoalPlanner preamble** once before the step loop: sanitize the goal, select a strategy, and emit ordered sub-tasks with step budgets.
+- Query a local Ollama model (e.g. `gemma4:e4b-it-q4_K_M`) per step — each step prompt shows only the _active sub-task_ instead of the full raw goal, keeping the context small.
+- Advance sub-tasks via `advance_subtask: true` in the action JSON; re-plan automatically when a sub-task exceeds its budget.
 - Run actions step-by-step using MCP tools.
 
 ### 2. Running Simulations

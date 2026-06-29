@@ -99,23 +99,41 @@ export class SkillManager {
 
   /**
    * Find a pattern that matches the given URL within a domain skill.
-   * Matching is done by checking if the URL contains the urlPattern substring.
+   *
+   * Matching rules:
+   * 1. Prefer an exact substring match against a non-domain-only pattern
+   *    (e.g. "cgv.vn/default/minions-monsters.html").
+   * 2. Otherwise allow the bare-domain pattern ONLY when the URL is at the
+   *    site root (path is "/" or empty). This prevents a homepage-learned
+   *    skill from being incorrectly applied to deep pages like
+   *    /en/cinox/site/<slug> or /<lang>/booking/* where the DOM is totally
+   *    different — which previously caused the agent to extract junk and
+   *    loop on analyze_page calls.
    */
   findMatchingPattern(url: string): { skill: DomainSkill; pattern: PagePattern } | null {
     const domain = extractDomain(url);
     const skill = this.loadSkill(domain);
     if (!skill) return null;
 
-    // Exact path match first, then domain-level fallback
     const exactMatch = skill.patterns.find((p) =>
       url.includes(p.urlPattern) && p.urlPattern !== domain
     );
+    if (exactMatch) return { skill, pattern: exactMatch };
+
+    // Domain-level fallback is only safe at site root.
+    let isSiteRoot = false;
+    try {
+      const u = new URL(url);
+      const segments = u.pathname.split("/").filter(Boolean);
+      isSiteRoot = segments.length === 0;
+    } catch {
+      isSiteRoot = false;
+    }
+
+    if (!isSiteRoot) return null;
+
     const domainFallback = skill.patterns.find((p) => p.urlPattern === domain);
-
-    const pattern = exactMatch ?? domainFallback;
-    if (!pattern) return null;
-
-    return { skill, pattern };
+    return domainFallback ? { skill, pattern: domainFallback } : null;
   }
 
   // ---------------------------------------------------------------------------

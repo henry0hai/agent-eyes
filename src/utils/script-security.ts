@@ -1,9 +1,11 @@
 const BLOCKED_PATTERNS = [
   /document\.cookie/i,
   /eval\(/i,
-  /Function\(/i,
-  /fetch\(/i,
-  /XMLHttpRequest/i,
+  // Function constructor — case-sensitive on purpose: the global Function is
+  // always capitalized (`new Function(...)` or `Function(...)`), while the
+  // `function` keyword is always lowercase. Using /i here caused legitimate
+  // IIFE wrappers like `(function(){...})()` to be falsely blocked.
+  /\bFunction\s*\(/,
   /WebSocket/i,
   /location\.replace/i,
   /location\.href\s*=/i,

@@ -11,14 +11,18 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { SessionManager } from "../browser/session-manager.js";
 import { OllamaClient } from "../ai/ollama-client.js";
 import { SkillManager } from "../ai/skill-manager.js";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import {
   chunkHtml,
   summarizeChunks,
   buildPageMap,
   extractWithSelectors,
   extractStructuredItems,
+  extractInteractiveElements,
   extractDomain,
 } from "../ai/page-analyzer.js";
+import { buildSimplifiedDomTree } from "../dom/dom-tree-builder.js";
 import { ANALYSIS_CHUNK_CHARS } from "../utils/tokenizer.js";
 import { waitForPageReady, makeUrlsAbsolute } from "../utils/browser-helpers.js";
 import { load } from "cheerio";
@@ -32,6 +36,57 @@ const analyzePageInputSchema = z.object({
   /** Ollama model name */
   model: z.string().optional().default(process.env.OLLAMA_MODEL || "gemma4:e4b-it-q4_K_M"),
 });
+
+async function extractYouTubeMetadata(page: any): Promise<{
+  title: string | null;
+  view_count: string | null;
+  like_count: string | null;
+  upload_date: string | null;
+} | null> {
+  try {
+    return await page.evaluate(() => {
+      // Title
+      const titleEl =
+        document.querySelector('h1.ytd-watch-metadata yt-formatted-string') ||
+        document.querySelector('yt-formatted-string.ytd-watch-metadata') ||
+        document.querySelector('h1.title') ||
+        document.querySelector('h1');
+      const title = titleEl ? titleEl.textContent.trim() : null;
+
+      // View count
+      const viewEl =
+        document.querySelector('span.view-count') ||
+        document.querySelector('.ytd-video-view-count-renderer span:first-child') ||
+        document.querySelector('ytd-video-view-count-renderer .view-count') ||
+        document.querySelector('[class*="view-count"]');
+      const view_count = viewEl ? viewEl.textContent.trim() : null;
+
+      // Like count — aria-label on the like button
+      const likeBtn =
+        document.querySelector('like-button-view-model button') ||
+        document.querySelector('ytd-toggle-button-renderer[is-icon-button] button') ||
+        document.querySelector('button[aria-label*="like"]');
+      const likeLabel = likeBtn ? likeBtn.getAttribute('aria-label') : null;
+      const likeMatch = likeLabel
+        ? likeLabel.match(/([\d,\.]+[KMB]?)\s*(?:likes?|other people)/i)
+        : null;
+      const like_count = likeMatch ? likeMatch[1] : likeLabel;
+
+      // Upload date
+      const dateEl =
+        document.querySelector('#info-strings yt-formatted-string') ||
+        document.querySelector('ytd-video-primary-info-renderer #info-strings yt-formatted-string') ||
+        document.querySelector('ytd-video-description-header-renderer #timestamp') ||
+        document.querySelector('yt-formatted-string[class*="date"]');
+      const upload_date = dateEl ? dateEl.textContent.trim() : null;
+
+      return { title, view_count, like_count, upload_date };
+    });
+  } catch (err) {
+    console.warn("[analyze_page] Failed to evaluate YouTube metadata extraction:", err);
+    return null;
+  }
+}
 
 export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager: SessionManager) {
   server.registerTool(
@@ -52,6 +107,40 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         
         // Wait for page load and dynamic content (SPA hydration)
         await waitForPageReady(page, url);
+
+        // Inject data-agent-id attributes in the live page DOM
+        await page.evaluate(() => {
+          const interactiveSelector = [
+            "a[href]",
+            "button",
+            "input:not([type='hidden'])",
+            "select",
+            "textarea",
+            "[role='button']",
+            "[role='tab']",
+            "[role='link']",
+            "[onclick]",
+            "[tabindex]",
+            "[data-date]",
+            "[data-day]",
+            "[data-time]",
+            "[data-action]",
+          ].join(",");
+
+          const elements = document.querySelectorAll(interactiveSelector);
+          let nextId = 1;
+          for (const el of Array.from(elements)) {
+            if (!el.hasAttribute("data-agent-id")) {
+              el.setAttribute("data-agent-id", String(nextId));
+              nextId++;
+            } else {
+              const existingId = Number(el.getAttribute("data-agent-id"));
+              if (!Number.isNaN(existingId) && existingId >= nextId) {
+                nextId = existingId + 1;
+              }
+            }
+          }
+        });
         
         const domain = extractDomain(url);
         const rawHtml = await page.content();
@@ -68,12 +157,42 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           if (cached) {
             console.log(`[analyze_page] Skill hit for "${domain}" (pattern: ${cached.pattern.urlPattern})`);
 
-            const focusedContent = cached.pattern.contentSelectors.length > 0
+            const isYouTubeWatch = url.includes("youtube.com/watch") || url.includes("youtu.be/");
+            let ytMeta = null;
+            if (isYouTubeWatch) {
+              ytMeta = await extractYouTubeMetadata(page);
+            }
+
+            let focusedContent = cached.pattern.contentSelectors.length > 0
               ? extractWithSelectors(html, cached.pattern.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
               : "";
             const items = cached.pattern.contentSelectors.length > 0
               ? extractStructuredItems(html, url, cached.pattern.contentSelectors)
               : [];
+            const interactives = cached.pattern.contentSelectors.length > 0
+              ? extractInteractiveElements(html, url, cached.pattern.contentSelectors)
+              : [];
+
+            if (isYouTubeWatch && ytMeta) {
+              const ytMetaMarkdown = [
+                `# YouTube Video Metadata`,
+                `- **Title**: ${ytMeta.title || "Not found"}`,
+                `- **Views**: ${ytMeta.view_count || "Not found"}`,
+                `- **Likes**: ${ytMeta.like_count || "Not found"}`,
+                `- **Upload Date**: ${ytMeta.upload_date || "Not found"}`
+              ].join("\n");
+              focusedContent = ytMetaMarkdown + "\n\n" + focusedContent;
+
+              if (ytMeta.title || ytMeta.view_count || ytMeta.like_count || ytMeta.upload_date) {
+                items.unshift({
+                  selector: "youtube-metadata",
+                  index: 0,
+                  headline: `YouTube Video Metadata: ${ytMeta.title || ""}`,
+                  text: `Views: ${ytMeta.view_count || ""}, Likes: ${ytMeta.like_count || ""}, Upload Date: ${ytMeta.upload_date || ""}`,
+                  url: url,
+                });
+              }
+            }
 
             const $ = load(html);
             const selectorMatchCount = cached.pattern.contentSelectors.reduce((total, selector) => {
@@ -109,6 +228,8 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
                 focusedContentChars: focusedContent.length,
                 items,
                 itemCount: items.length,
+                interactives,
+                interactiveCount: interactives.length,
                 selectorMatchCount,
                 skillSuccessCount: cached.skill.successCount,
                 chunksAnalyzed: 0,
@@ -132,26 +253,83 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         }
 
         // --- Phase 2: Analyze the page ---
-        console.log(`[analyze_page] No skill for "${domain}". Running chunked analysis...`);
         const ollama = new OllamaClient();
+        const modelName = args.model || "gemma4:e4b-it-q4_K_M";
+        let pageMap;
+        let chunksAnalyzed = 0;
+        let chunkSummaries: any[] = [];
+        let simplifiedTreeText: string | null = null;
+        let analysisMethod = "tree-based";
 
-        const allChunks = chunkHtml(html);
-        const chunks = allChunks.slice(0, args.maxChunks);
-        console.log(`[analyze_page] ${allChunks.length} total chunks, processing ${chunks.length}`);
+        try {
+          console.log(`[analyze_page] Running programmatic DOM tree analysis...`);
+          const tree = buildSimplifiedDomTree(html);
+          simplifiedTreeText = tree.toXMLString();
 
-        const summarized = await summarizeChunks(chunks, ollama, args.model);
-        const pageMap = await buildPageMap(summarized, url, title, ollama, args.model, html);
+          // Save tree text for debug inspection
+          // try {
+          //   const debugDir = path.resolve(process.cwd(), "debug-dom-trees");
+          //   await fs.mkdir(debugDir, { recursive: true });
+          //   await fs.writeFile(path.join(debugDir, `${domain}.xml`), simplifiedTreeText, "utf8");
+          //   console.log(`[analyze_page] Debug DOM tree saved to: debug-dom-trees/${domain}.xml`);
+          // } catch (writeErr) {
+          //   console.warn(`[analyze_page] Failed to write debug DOM tree:`, writeErr);
+          // }
+
+          pageMap = await buildPageMap([], url, title, ollama, modelName, html, simplifiedTreeText);
+        } catch (treeErr) {
+          console.warn(`[analyze_page] Tree analysis failed, falling back to chunked analysis:`, treeErr);
+          analysisMethod = "chunk-based";
+          const allChunks = chunkHtml(html);
+          const chunks = allChunks.slice(0, args.maxChunks);
+          console.log(`[analyze_page] ${allChunks.length} total chunks, processing ${chunks.length}`);
+
+          const summarized = await summarizeChunks(chunks, ollama, modelName);
+          chunksAnalyzed = summarized.length;
+          chunkSummaries = summarized.map((c) => ({ index: c.index, summary: c.summary }));
+          pageMap = await buildPageMap(summarized, url, title, ollama, modelName, html, null);
+        }
 
         // --- Phase 3: Save skill and extract focused content ---
         const skill = skillManager.learnFromPageMap(pageMap, url);
         console.log(`[analyze_page] Saved skill for "${domain}" (v${skill.version})`);
 
-        const focusedContent = pageMap.contentSelectors.length > 0
+        const isYouTubeWatch = url.includes("youtube.com/watch") || url.includes("youtu.be/");
+        let ytMeta = null;
+        if (isYouTubeWatch) {
+          ytMeta = await extractYouTubeMetadata(page);
+        }
+
+        let focusedContent = pageMap.contentSelectors.length > 0
           ? extractWithSelectors(html, pageMap.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
           : "";
         const items = pageMap.contentSelectors.length > 0
           ? extractStructuredItems(html, url, pageMap.contentSelectors)
           : [];
+        const interactives = pageMap.contentSelectors.length > 0
+          ? extractInteractiveElements(html, url, pageMap.contentSelectors)
+          : [];
+
+        if (isYouTubeWatch && ytMeta) {
+          const ytMetaMarkdown = [
+            `# YouTube Video Metadata`,
+            `- **Title**: ${ytMeta.title || "Not found"}`,
+            `- **Views**: ${ytMeta.view_count || "Not found"}`,
+            `- **Likes**: ${ytMeta.like_count || "Not found"}`,
+            `- **Upload Date**: ${ytMeta.upload_date || "Not found"}`
+          ].join("\n");
+          focusedContent = ytMetaMarkdown + "\n\n" + focusedContent;
+
+          if (ytMeta.title || ytMeta.view_count || ytMeta.like_count || ytMeta.upload_date) {
+            items.unshift({
+              selector: "youtube-metadata",
+              index: 0,
+              headline: `YouTube Video Metadata: ${ytMeta.title || ""}`,
+              text: `Views: ${ytMeta.view_count || ""}, Likes: ${ytMeta.like_count || ""}, Upload Date: ${ytMeta.upload_date || ""}`,
+              url: url,
+            });
+          }
+        }
 
         // Selector diagnostics: how many of the saved selectors actually match
         const $ = load(html);
@@ -168,6 +346,7 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           staleCacheReason,
           domain,
           url,
+          analysisMethod,
           pageType: pageMap.pageType,
           sections: pageMap.sections,
           contentSelectors: pageMap.contentSelectors,
@@ -177,10 +356,13 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           focusedContentChars: focusedContent.length,
           items,
           itemCount: items.length,
+          interactives,
+          interactiveCount: interactives.length,
           selectorDiagnostics,
           totalMatchedElements,
-          chunksAnalyzed: summarized.length,
-          chunkSummaries: summarized.map((c) => ({ index: c.index, summary: c.summary })),
+          chunksAnalyzed,
+          chunkSummaries,
+          simplifiedTreeText,
           skillSaved: true,
         };
 

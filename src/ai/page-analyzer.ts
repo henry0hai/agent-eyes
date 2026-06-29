@@ -147,7 +147,7 @@ export async function summarizeChunks(
 // PageMap construction
 // ---------------------------------------------------------------------------
 
-const PAGE_MAP_SYSTEM = `You are a web page structure analyst. Extract CSS selectors from page content summaries.
+const PAGE_MAP_SYSTEM = `You are a web page structure analyst. Extract CSS selectors from the simplified DOM tree or page summaries.
 
 Output ONLY a JSON object — no explanation, no markdown, no comments, no preamble:
 {
@@ -165,21 +165,34 @@ CRITICAL RULES for CSS selectors (contentSelectors and noiseSelectors):
 - Each value MUST be a valid CSS selector: a tag name, class (.classname), ID (#id), or combination
 - VALID examples: ".article-list", "article", "#main", ".item-news", "div.content", "ytd-watch-metadata", "#primary"
 - INVALID — NEVER use: comments like "/* ... */", plain English descriptions, empty strings
-- If you see class names like "list-news-subfolder" in the summaries, use ".list-news-subfolder"
-- If you see layout wrappers like "ytd-watch-metadata" or "#primary" for videos, use them
+- If you see class names or data-attributes in the tree or summaries, use them (e.g. ".list-news-subfolder" or "#cgv20260706")
 - If you cannot identify real CSS selectors, use empty arrays: [] 
-- Do NOT guess. Only include selectors you actually saw mentioned in the summaries.`;
+- Do NOT guess. Only include selectors you actually saw or inferred from the page layout structure.`;
 
 /** Returns true only if value looks like a real CSS selector (not a comment or English description) */
 function isValidCssSelector(s: string): boolean {
   if (!s || s.trim().length === 0) return false;
   if (s.trim().startsWith("/*") || s.trim().startsWith("//")) return false;
+  
+  const trimmed = s.trim();
+  // Reject bare generic tags that represent layout rather than semantic items
+  const genericBareTags = ["li", "ul", "ol", "div", "span", "p", "a", "section", "main", "body", "html", "hgroup"];
+  if (genericBareTags.includes(trimmed.toLowerCase())) {
+    return false;
+  }
+
+  // Reject generic top-level wrappers
+  const genericWrappers = ["#dark_theme", "#top", "#wrapper", ".wrapper", "#page", ".page", "body", "html"];
+  if (genericWrappers.includes(trimmed.toLowerCase())) {
+    return false;
+  }
+
   // Must start with a letter, dot, hash, asterisk, or bracket
-  return /^[a-zA-Z.*#[\-_]/.test(s.trim());
+  return /^[a-zA-Z.*#[\-_]/.test(trimmed);
 }
 
 /**
- * Build a PageMap from chunk summaries using the LLM.
+ * Build a PageMap from chunk summaries or simplified DOM tree using the LLM.
  *
  * If `html` is provided, real DOM-observed class/id selectors are extracted
  * and injected into the LLM prompt, and the LLM's proposed selectors are
@@ -195,12 +208,15 @@ export async function buildPageMap(
   ollama: OllamaClient,
   model: string,
   html?: string,
+  treeText?: string | null,
 ): Promise<PageMap> {
   const domain = extractDomain(url);
 
-  const summaryBlock = chunks
-    .map((c) => `=== Chunk ${c.index + 1} ===\n${c.summary || c.content.slice(0, 500)}`)
-    .join("\n\n");
+  const summaryOrTreeBlock = treeText
+    ? `Simplified Interactive DOM Tree:\n${treeText}`
+    : `Chunk Summaries:\n${chunks
+        .map((c) => `=== Chunk ${c.index + 1} ===\n${c.summary || c.content.slice(0, 500)}`)
+        .join("\n\n")}`;
 
   // Real DOM-observed candidate selectors — pre-computed so the LLM picks
   // from selectors that actually exist on the page instead of guessing.
@@ -214,10 +230,9 @@ export async function buildPageMap(
   const prompt = `URL: ${url}
 Page Title: ${title}
 
-Chunk Summaries:
-${summaryBlock}${candidateBlock}
+${summaryOrTreeBlock}${candidateBlock}
 
-Build a PageMap JSON for this page. Prefer selectors from the "Candidate selectors observed in the live DOM" list above when they fit the content type.`;
+Build a PageMap JSON for this page. Prefer selectors from the "Candidate selectors observed in the live DOM" list or target selectors from the interactive elements when they fit the content type.`;
 
   let raw = "";
   try {
@@ -306,9 +321,23 @@ export function extractWithSelectors(
   maxChars: number = ANALYSIS_CHUNK_CHARS * 2,
 ): string {
   const $ = load(html);
+
+  // Strip noise tags that pollute content extraction (matching chunkHtml & extractStructuredItems)
+  for (const tag of ["script", "style", "noscript", "template"]) {
+    try { $(tag).remove(); } catch { /* ignore */ }
+  }
+
   const parts: string[] = [];
 
-  for (const selector of selectors) {
+  // Detect active modals/overlays and prioritize them
+  const modalSelectors = ["#colorbox", ".modal", ".dialog", ".overlay", "[role=dialog]", "#cboxContent"];
+  const activeModalSelectors = modalSelectors.filter(s => {
+    try { return $(s).length > 0; } catch { return false; }
+  });
+
+  const allSelectors = [...activeModalSelectors, ...selectors];
+
+  for (const selector of allSelectors) {
     try {
       $(selector).each((_, el) => {
         const sectionHtml = $.html(el);
@@ -524,6 +553,180 @@ export function extractStructuredItems(
 }
 
 // ---------------------------------------------------------------------------
+// Interactive widget inventory (real selectors for clickable elements)
+// ---------------------------------------------------------------------------
+
+export interface InteractiveElement {
+  /** Parent content selector that this element was found inside */
+  selector: string;
+  /** Tag name (lowercased): "li", "a", "button", "input", "div" */
+  tag: string;
+  /** Element id if present — usable directly as "#id" selector */
+  id?: string;
+  /** Up to 6 class names — usable as ".class1.class2" selectors */
+  classes?: string[];
+  /** Resolved absolute href if element is or contains a link */
+  href?: string;
+  /** Raw onclick attribute (truncated to 160 chars) — reveals JS handlers like getscheduledate('20260706',this) */
+  onclick?: string;
+  /** Map of data-* attributes (up to 8) — common for date/time/widget identifiers */
+  dataAttrs?: Record<string, string>;
+  /** aria-label or role attribute if present */
+  ariaLabel?: string;
+  /** Visible text content (collapsed, ≤ 80 chars) */
+  text?: string;
+  /** A concrete CSS selector string the LLM can pass to browser_interact (prefers id, falls back to tag.class) */
+  cssSelector: string;
+}
+
+export interface ExtractInteractiveOptions {
+  /** Maximum interactive elements per parent selector (default 25) */
+  maxPerSelector?: number;
+  /** Maximum total elements across all selectors (default 80) */
+  maxTotal?: number;
+}
+
+/** CSS for any element a user might click / interact with. Kept broad on purpose
+ *  because many sites attach handlers via id+onclick on plain divs/lis (e.g. CGV
+ *  cinema schedule tabs: <li class="day" id="cgv20260706" onclick="...">). */
+const INTERACTIVE_SELECTOR = [
+  "[onclick]",
+  "a[href]",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "[role=button]",
+  "[role=tab]",
+  "[role=link]",
+  "[tabindex]",
+  "[data-date]",
+  "[data-day]",
+  "[data-time]",
+  "[data-action]",
+  "[data-target]",
+  "[data-toggle]",
+].join(",");
+
+function cssIdent(value: string): string {
+  // Escape characters that aren't valid in unescaped CSS identifiers
+  return value.replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+}
+
+function buildCssSelector(tag: string, id: string | undefined, classes: string[]): string {
+  if (id) return `#${cssIdent(id)}`;
+  if (classes.length > 0) {
+    const useClasses = classes.slice(0, 2).map(cssIdent).join(".");
+    return `${tag}.${useClasses}`;
+  }
+  return tag;
+}
+
+/**
+ * Walk each content selector and inventory the clickable / interactive
+ * descendants. This is what the agent needs to actually click on real-world
+ * widgets — `extractStructuredItems` only captures headline/url/image, which
+ * is fine for citation but useless for date pickers, cinema tabs, calendar
+ * cells, and other JS-handler-driven controls whose only "selector" is an
+ * inline `onclick` plus an id.
+ */
+export function extractInteractiveElements(
+  html: string,
+  baseUrl: string,
+  selectors: string[],
+  options: ExtractInteractiveOptions = {},
+): InteractiveElement[] {
+  const { maxPerSelector = 100, maxTotal = 400 } = options;
+  const $ = load(html);
+  for (const tag of ["script", "style", "noscript", "template"]) {
+    try { $(tag).remove(); } catch { /* ignore */ }
+  }
+
+  // Detect active modals/overlays and prioritize them
+  const modalSelectors = ["#colorbox", ".modal", ".dialog", ".overlay", "[role=dialog]", "#cboxContent"];
+  const activeModalSelectors = modalSelectors.filter(s => {
+    try { return $(s).length > 0; } catch { return false; }
+  });
+
+  const allSelectors = [...activeModalSelectors, ...selectors];
+  if (allSelectors.length === 0) return [];
+
+  const out: InteractiveElement[] = [];
+  const seen = new Set<string>(); // dedupe by id-or-cssSelector+text
+
+  for (const selector of allSelectors) {
+    if (out.length >= maxTotal) break;
+    let parents;
+    try { parents = $(selector); } catch { continue; }
+    if (parents.length === 0) continue;
+
+    let perSelector = 0;
+    parents.each((_, parent) => {
+      if (perSelector >= maxPerSelector || out.length >= maxTotal) return false;
+      const $parent = $(parent);
+      // Include the parent itself if it's interactive, then its descendants
+      const candidates = $parent.is(INTERACTIVE_SELECTOR)
+        ? [parent, ...$parent.find(INTERACTIVE_SELECTOR).toArray()]
+        : $parent.find(INTERACTIVE_SELECTOR).toArray();
+
+      for (const el of candidates) {
+        if (perSelector >= maxPerSelector || out.length >= maxTotal) break;
+        const $el = $(el);
+        const tag = ((el as any).tagName || (el as any).name || "").toLowerCase();
+        if (!tag) continue;
+
+        const id = $el.attr("id")?.trim() || undefined;
+        const classAttr = ($el.attr("class") || "").trim();
+        const classes = classAttr ? classAttr.split(/\s+/).slice(0, 6) : [];
+
+        const rawHref = $el.attr("href");
+        const href = resolveUrl(baseUrl, rawHref);
+
+        const rawOnclick = $el.attr("onclick");
+        const onclick = rawOnclick ? rawOnclick.replace(/\s+/g, " ").trim().slice(0, 160) : undefined;
+
+        const dataAttrs: Record<string, string> = {};
+        const attrs = ((el as any).attribs || {}) as Record<string, string>;
+        let dataCount = 0;
+        for (const key of Object.keys(attrs)) {
+          if (!key.startsWith("data-")) continue;
+          if (dataCount >= 8) break;
+          dataAttrs[key] = attrs[key].slice(0, 80);
+          dataCount++;
+        }
+
+        const ariaLabel = $el.attr("aria-label")?.trim() || $el.attr("role")?.trim() || undefined;
+        const text = collapseWhitespace($el.text()).slice(0, 80) || undefined;
+        const cssSelector = buildCssSelector(tag, id, classes);
+
+        // Skip elements with zero signal (no id, no onclick, no href, no data-*, no text)
+        if (!id && !onclick && !href && !text && Object.keys(dataAttrs).length === 0) continue;
+
+        const dedupKey = `${cssSelector}::${text || ""}::${onclick || href || ""}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+
+        out.push({
+          selector,
+          tag,
+          ...(id ? { id } : {}),
+          ...(classes.length > 0 ? { classes } : {}),
+          ...(href ? { href } : {}),
+          ...(onclick ? { onclick } : {}),
+          ...(Object.keys(dataAttrs).length > 0 ? { dataAttrs } : {}),
+          ...(ariaLabel ? { ariaLabel } : {}),
+          ...(text ? { text } : {}),
+          cssSelector,
+        });
+        perSelector++;
+      }
+    });
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -620,7 +823,7 @@ const NOISE_TAGS = new Set([
   "nav", "header", "footer", "aside", "form", "script", "style", "noscript",
   "template", "iframe", "svg", "canvas", "button", "input", "select", "textarea",
 ]);
-const STRUCTURAL_TAGS = ["article", "main", "section", "li"];
+const STRUCTURAL_TAGS = ["article"];
 
 function escapeClassName(cls: string): string {
   return cls.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);

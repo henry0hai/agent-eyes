@@ -294,7 +294,8 @@ npm run test:ai-client-example
 3. **Optimize performance**
    - Use persistent profiles (`AGENT_EYE_PROFILE_ROOT`)
    - Enable DOM caching (automatic)
-   - Tune Ollama model selection
+  - Tune Ollama model selection
+  - Keep one shared Ollama context (`OLLAMA_NUM_CTX`) and set `OLLAMA_KEEP_ALIVE=10m`
 
 See [AI_ORCHESTRATION_USE_CASES.md](../AI_ORCHESTRATION_USE_CASES.md) for integration patterns and [DEVELOPMENT.md](../DEVELOPMENT.md) for setup.
 

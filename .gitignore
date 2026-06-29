@@ -4,6 +4,7 @@ dist/
 test-screenshots/
 debug-screenshots/
 debug-json-failures/
+debug-dom-trees/
 
 # environment files
 .env

@@ -15,7 +15,8 @@ git clone <repo>
 cd agent-eyes
 npm install
 npx playwright install chromium
-cp .env.example .env
+cp .env.sample .env
+# or: cp .env.example .env
 npm run prepare  # Enable git hooks
 ```
 

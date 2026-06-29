@@ -30,11 +30,25 @@ describe("tokenizer", () => {
 describe("script-security", () => {
   it("detects dangerous patterns", () => {
     expect(isRestrictedScript("document.cookie")).toBe(true);
-    expect(isRestrictedScript("fetch('/api')")).toBe(true);
+    expect(isRestrictedScript("new Function('return 1')()")).toBe(true);
     expect(isRestrictedScript("new WebSocket('ws://...')")).toBe(true);
     expect(isRestrictedScript("location.href = '...'")).toBe(true);
     expect(isRestrictedScript("location.replace('...')")).toBe(true);
     expect(isRestrictedScript("navigator.credentials.get()")).toBe(true);
+    expect(isRestrictedScript("eval('1+1')")).toBe(true);
+  });
+
+  it("allows fetch() (needed for AJAX endpoint discovery in booking workflows)", () => {
+    expect(isRestrictedScript("return fetch('/api').then(r => r.json())")).toBe(false);
+    expect(isRestrictedScript("return await fetch('/en/ajaxschedule/xyz').then(r=>r.json())")).toBe(false);
+  });
+
+  it("does NOT falsely block the lowercase `function` keyword (IIFEs, callbacks, etc.)", () => {
+    // Regression: /Function\(/i previously matched the `function(` keyword,
+    // blocking legitimate IIFE wrappers like `(function(){...})()`.
+    expect(isRestrictedScript("(function(){ return 1; })()")).toBe(false);
+    expect(isRestrictedScript("return [1,2,3].map(function(n){ return n*2; })")).toBe(false);
+    expect(isRestrictedScript("const f = function named(){ return 42; }; return f();")).toBe(false);
   });
 
   it("allows safe DOM/window read operations", () => {
@@ -53,9 +67,9 @@ describe("script-security", () => {
   });
 
   it("returns warnings for each blocked pattern", () => {
-    const warnings = getRestrictedScriptWarnings("document.cookie = 'x'; fetch('/api')");
+    const warnings = getRestrictedScriptWarnings("document.cookie = 'x'; new Function('1+1')()");
     expect(warnings.length).toBeGreaterThanOrEqual(2);
     expect(warnings.some((w) => w.includes("document.cookie"))).toBe(true);
-    expect(warnings.some((w) => w.includes("fetch"))).toBe(true);
+    expect(warnings.some((w) => /Function/.test(w))).toBe(true);
   });
 });

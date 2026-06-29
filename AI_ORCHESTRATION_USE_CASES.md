@@ -164,7 +164,8 @@ npm install
 npx playwright install chromium
 
 # 2. Copy environment template
-cp .env.example .env
+cp .env.sample .env
+# or: cp .env.example .env
 ```
 
 Minimum configuration:
@@ -172,6 +173,8 @@ Minimum configuration:
 ```bash
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=gemma4:e4b-it-q4_K_M
+OLLAMA_NUM_CTX=16384
+OLLAMA_KEEP_ALIVE=10m
 AGENT_EYE_HEADLESS=true
 ```
 

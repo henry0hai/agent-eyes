@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { extractStructuredItems } from "../../src/ai/page-analyzer.js";
+import { extractStructuredItems, extractInteractiveElements } from "../../src/ai/page-analyzer.js";
 
 // CNN-like card list — same shape as production HTML
 const CNN_LIKE_HTML = `
@@ -111,5 +111,106 @@ describe("extractStructuredItems", () => {
     const html = `<div class="empty"></div><div class="empty"><span></span></div>`;
     const items = extractStructuredItems(html, "https://example.com/", [".empty"]);
     expect(items.length).toBe(0);
+  });
+});
+
+// CGV-cinema-like booking widget — date tabs use inline onclick + id-based selectors,
+// NOT data-date or href. This is the exact pattern that defeated the LLM previously
+// (it kept fabricating selectors like ".schedule-day" and "a[href*='07-Mon-06']").
+const CGV_LIKE_HTML = `
+<!doctype html>
+<html><body>
+  <div class="theatre-wrap">
+    <ul class="schedule-day-list">
+      <li class="day cgv-onlyone current" id="cgv20260706" onclick="getscheduledate('20260706',this)">
+        <strong>06</strong><span>Mon</span>
+      </li>
+      <li class="day cgv-onlyone" id="cgv20260707" onclick="getscheduledate('20260707',this)">
+        <strong>07</strong><span>Tue</span>
+      </li>
+      <li class="day cgv-onlyone" id="cgv20260708" onclick="getscheduledate('20260708',this)">
+        <strong>08</strong><span>Wed</span>
+      </li>
+    </ul>
+    <div class="showtimes-container">
+      <a class="book-btn" href="/booking?film=supergirl&date=20260706" data-film="supergirl">Book 19:30</a>
+      <button type="button" data-target="#trailer" aria-label="Watch trailer">Trailer</button>
+    </div>
+  </div>
+  <script>var noise=true;</script>
+</body></html>
+`;
+
+describe("extractInteractiveElements", () => {
+  it("captures id, onclick, classes, and a usable cssSelector for inline-handler widgets", () => {
+    const els = extractInteractiveElements(CGV_LIKE_HTML, "https://www.cgv.vn/", [".theatre-wrap"]);
+
+    const day7 = els.find((e) => e.id === "cgv20260706");
+    expect(day7).toBeDefined();
+    expect(day7!.tag).toBe("li");
+    expect(day7!.cssSelector).toBe("#cgv20260706");
+    expect(day7!.onclick).toBe("getscheduledate('20260706',this)");
+    expect(day7!.classes).toEqual(expect.arrayContaining(["day", "cgv-onlyone"]));
+    expect(day7!.text).toContain("06");
+
+    // All three date tabs surfaced
+    const dayIds = els.filter((e) => e.id?.startsWith("cgv2026")).map((e) => e.id);
+    expect(dayIds).toEqual(["cgv20260706", "cgv20260707", "cgv20260708"]);
+  });
+
+  it("resolves anchor hrefs to absolute URLs and exposes data-* attributes", () => {
+    const els = extractInteractiveElements(CGV_LIKE_HTML, "https://www.cgv.vn/", [".showtimes-container"]);
+
+    const bookBtn = els.find((e) => e.tag === "a");
+    expect(bookBtn).toBeDefined();
+    expect(bookBtn!.href).toBe("https://www.cgv.vn/booking?film=supergirl&date=20260706");
+    expect(bookBtn!.dataAttrs).toEqual({ "data-film": "supergirl" });
+
+    const trailerBtn = els.find((e) => e.tag === "button");
+    expect(trailerBtn).toBeDefined();
+    expect(trailerBtn!.dataAttrs).toEqual({ "data-target": "#trailer" });
+    expect(trailerBtn!.ariaLabel).toBe("Watch trailer");
+  });
+
+  it("strips <script> noise and skips elements with no signal", () => {
+    const html = `
+      <div class="wrap">
+        <span></span>
+        <a href="javascript:void(0)"></a>
+        <button>Real</button>
+        <script>window.x=1;</script>
+      </div>
+    `;
+    const els = extractInteractiveElements(html, "https://example.com/", [".wrap"]);
+    // empty span, javascript: anchor (no text/href/onclick/data-* → no signal) are skipped
+    expect(els.length).toBe(1);
+    expect(els[0].tag).toBe("button");
+    expect(els[0].text).toBe("Real");
+  });
+
+  it("returns [] when no selectors are provided", () => {
+    expect(extractInteractiveElements(CGV_LIKE_HTML, "https://www.cgv.vn/", [])).toEqual([]);
+  });
+
+  it("dedupes identical widgets repeated across multiple parent selectors", () => {
+    const els = extractInteractiveElements(
+      CGV_LIKE_HTML,
+      "https://www.cgv.vn/",
+      [".theatre-wrap", ".schedule-day-list"], // both match the date list
+    );
+    const dayIds = els.filter((e) => e.id?.startsWith("cgv2026")).map((e) => e.id);
+    // Each date appears exactly once despite two parent selectors
+    expect(new Set(dayIds).size).toBe(dayIds.length);
+    expect(dayIds).toContain("cgv20260706");
+  });
+
+  it("respects maxTotal limit", () => {
+    const els = extractInteractiveElements(
+      CGV_LIKE_HTML,
+      "https://www.cgv.vn/",
+      [".theatre-wrap"],
+      { maxTotal: 2 },
+    );
+    expect(els.length).toBeLessThanOrEqual(2);
   });
 });

@@ -79,6 +79,17 @@ vm_stat # macOS
    OLLAMA_HOST=127.0.0.1:11434 ollama serve
    ```
 
+5. **Missing shared context settings**
+
+   ```bash
+   # Verify shared runtime settings
+   cat .env | grep -E 'OLLAMA_(NUM_CTX|KEEP_ALIVE)'
+
+   # Recommended defaults
+   OLLAMA_NUM_CTX=16384
+   OLLAMA_KEEP_ALIVE=10m
+   ```
+
 #### Playwright Chromium Missing
 
 **Symptom**: `Error: browser.launch: Chromium not found`
@@ -146,6 +157,20 @@ NODE_OPTIONS='--max-old-space-size=2048' npm test
    ```bash
    OLLAMA_MODEL=tinyllama  # Faster
    AGENT_EYE_NAV_TIMEOUT_MS=60000  # 60 seconds
+   ```
+
+3. **Duplicate Ollama model instances (high RAM + lag)**
+   - Symptom: `ollama ps` shows unexpectedly high memory for one model
+   - Cause: mixed `num_ctx` values create separate model instances
+
+   **Fix**: use one shared context size via `.env`
+
+   ```bash
+   OLLAMA_NUM_CTX=16384
+   OLLAMA_KEEP_ALIVE=10m
+
+   # Then restart server and verify
+   ollama ps
    ```
 
 3. **Consensus runs (Phase 3)**
@@ -390,7 +415,8 @@ npm run build
 
 ```bash
 # Ensure .env exists
-cp .env.example .env
+cp .env.sample .env
+# or: cp .env.example .env
 
 # Verify format (no spaces around =)
 cat .env | head -5
@@ -477,7 +503,7 @@ cat .env | head -5
 **Prevention**:
 
 - Never commit `.env` file
-- Use `.env.example` with template values
+- Use `.env.sample` (or `.env.example`) with template values
 - Rotate secrets if accidentally logged
 
 #### Memory Leak on Long-Running Server

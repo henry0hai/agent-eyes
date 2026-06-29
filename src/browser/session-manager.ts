@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { Browser, BrowserContext, Page, chromium } from "playwright";
 import { config, type BrowserMode } from "../config.js";
-import type { NavigateOptions, NavigateResult } from "../types.js";
+import type { NavigateOptions, NavigateResult, NetworkLog } from "../types.js";
 import { createDomainSecurityConfig, isDomainAllowed } from "../utils/domain-security.js";
 import { checkMemoryHealth } from "../utils/memory-monitor.js";
 
@@ -58,6 +58,8 @@ export class SessionManager {
     saveLocalStorage: true,
     cookiesPath: path.join(config.browser.profileRoot, "cookies.json"),
   };
+  private networkLogs: NetworkLog[] = [];
+  private interceptedPages = new WeakSet<Page>();
   private userAgentIndex = 0;
 
   setDomainSecurityPolicy(mode: DomainSecurityMode, domains: string[] = []): void {
@@ -95,13 +97,19 @@ export class SessionManager {
       const cookiePath = this.persistenceConfig.cookiesPath || path.join(config.browser.profileRoot, `cookies-${profile}.json`);
       await fs.mkdir(path.dirname(cookiePath), { recursive: true });
       await fs.writeFile(cookiePath, JSON.stringify(cookies, null, 2));
-      console.log(`💾 Saved ${cookies.length} cookies for profile '${profile}'`);
+      if (process.stdout.writable) {
+        console.log(`💾 Saved ${cookies.length} cookies for profile '${profile}'`);
+      }
     } catch (error: any) {
       const msg = error?.message || String(error);
       if (msg.includes("closed") || msg.includes("not supported") || msg.includes("Protocol error")) {
-        console.log(`ℹ️ Browser closed before cookies could be saved for profile '${profile}'.`);
+        if (process.stdout.writable) {
+          console.log(`ℹ️ Browser closed before cookies could be saved for profile '${profile}'.`);
+        }
       } else {
-        console.warn(`⚠️ Failed to save cookies for profile '${profile}':`, error);
+        if (process.stderr.writable) {
+          console.warn(`⚠️ Failed to save cookies for profile '${profile}':`, error);
+        }
       }
     }
   }
@@ -124,6 +132,7 @@ export class SessionManager {
   }
 
   async navigate(options: NavigateOptions): Promise<NavigateResult> {
+    this.networkLogs = []; // Clear log buffer on new navigation
     const alert = checkMemoryHealth();
     if (alert?.level === "critical") {
       throw new Error(
@@ -170,6 +179,10 @@ export class SessionManager {
 
     this.currentSession = { page, mode, profile };
     return result;
+  }
+
+  getNetworkLogs(): NetworkLog[] {
+    return this.networkLogs;
   }
 
   getActivePage(): Page {
@@ -220,7 +233,38 @@ export class SessionManager {
     this.currentSession = null;
   }
 
+  private setupNetworkInterception(page: Page): void {
+    if (this.interceptedPages.has(page)) return;
+    this.interceptedPages.add(page);
+
+    page.on("response", (response) => {
+      try {
+        const request = response.request();
+        const type = request.resourceType();
+        const contentType = response.headers()["content-type"] || "unknown";
+
+        const log: NetworkLog = {
+          url: response.url(),
+          method: request.method(),
+          resourceType: type,
+          status: response.status(),
+          contentType,
+          timestamp: Date.now(),
+        };
+
+        this.networkLogs.push(log);
+
+        if (this.networkLogs.length > 200) {
+          this.networkLogs.shift();
+        }
+      } catch {
+        // Ignore errors if response context is disposed
+      }
+    });
+  }
+
   private async ensurePage(mode: BrowserMode, profile: string): Promise<Page> {
+    let page: Page;
     if (mode === "incognito") {
       await this.resetIncognitoContext();
       const context = this.incognitoContext;
@@ -229,17 +273,19 @@ export class SessionManager {
         throw new Error("Incognito context failed to initialize.");
       }
 
-      const page = await context.newPage();
-      return page;
+      page = await context.newPage();
+    } else {
+      const context = await this.ensurePersistentContext(profile);
+      const pages = context.pages();
+      if (pages.length > 0) {
+        page = pages[0];
+      } else {
+        page = await context.newPage();
+      }
     }
 
-    const context = await this.ensurePersistentContext(profile);
-    const pages = context.pages();
-    if (pages.length > 0) {
-      return pages[0];
-    }
-
-    return context.newPage();
+    this.setupNetworkInterception(page);
+    return page;
   }
 
   private touchProfile(profile: string, context: BrowserContext): void {

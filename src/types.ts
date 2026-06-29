@@ -33,3 +33,12 @@ export interface OptimizedContent {
   approximateTokens: number;
   interactiveMap: Record<string, InteractiveElement>;
 }
+
+export interface NetworkLog {
+  url: string;
+  method: string;
+  resourceType: string;
+  status: number;
+  contentType: string;
+  timestamp: number;
+}
