@@ -12,13 +12,32 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { jsonrepair } from "jsonrepair";
+import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as fs from "node:fs";
-import { OllamaClient } from "../src/ai/ollama-client.js";
-import { planGoal, type GoalPlan, type SubTask } from "../src/ai/goal-planner.js";
 import { buildChunkedAnswer, extractFoundItems } from "../src/ai/chunked-answer-builder.js";
-import { jsonrepair } from "jsonrepair";
+import { runDeepResearch } from "../src/ai/deep-research.js";
+import { validateToolArgs } from "../src/ai/tool-arg-validator.js";
+import { planGoal, type GoalPlan, type SubTask } from "../src/ai/goal-planner.js";
+import {
+  filterUsefulItems as filterNewsItems,
+  getFallbackNewsListingUrls as getFallbackListingUrls,
+  getNewsCollectionStatus,
+  getRequiredItemThreshold as getRequiredNewsItemThreshold,
+  isNewsCollectionGoal as isNewsCollectionGoalHelper,
+  shouldEnforceNewsCollectionThreshold,
+  truncateAtWordBoundary as truncateAtWordBoundaryHelper,
+} from "../src/ai/news-gathering.js";
+import { OllamaClient } from "../src/ai/ollama-client.js";
+import {
+  evaluateRunHeuristic,
+  normalizeUrlForDistinctness,
+  parseNumberedItemsWithUrl,
+} from "../src/ai/run-evaluator.js";
+import { appendRunLog, type RunLogEntry } from "../src/ai/run-log.js";
+import { SkillManager } from "../src/ai/skill-manager.js";
+import { config } from "../src/config.js";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -28,16 +47,20 @@ const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 const args = process.argv.slice(2);
 const hasScreenshot = args.includes("--screenshot");
-const goal = args.filter((a) => a !== "--screenshot")[0] ||
+const noEvaluate = args.includes("--no-evaluate");
+const llmEvaluate = args.includes("--llm-evaluate") || process.env.LLM_EVALUATE === "true";
+const goal = args.filter((a) => !a.startsWith("--"))[0] ||
   "go to vnexpress.net, get 10 news articles, and write a short summary.";
 const model = process.env.OLLAMA_MODEL || "gemma4:e4b-it-q4_K_M";
 const maxSteps = 20;
 const debugScreenshots = hasScreenshot || process.env.DEBUG_SCREENSHOTS === "true";
+const doEvaluate = !noEvaluate && process.env.RUN_EVAL_TESTS !== "true";
 
 console.log(`🤖 Starting Smart Browser Agent (3-Phase)`);
 console.log(`🎯 Goal: "${goal}"`);
 console.log(`🧠 Local Model: "${model}"`);
 console.log(`📸 Debug Screenshots: ${debugScreenshots ? "ENABLED" : "DISABLED"}`);
+console.log(`📊 Post-run Evaluation: ${doEvaluate ? (llmEvaluate ? "LLM-JUDGE" : "HEURISTIC") : "DISABLED"}`);
 
 // ---------------------------------------------------------------------------
 // System prompt
@@ -175,12 +198,12 @@ function cleanAndParseJson(raw: string): any {
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
     throw new Error(`No JSON found in raw text`);
   }
-  
+
   let jsonSubStr = cleaned.slice(firstBrace, lastBrace + 1);
-  
+
   // Apply regex-based unescaped quote escaper first
   jsonSubStr = escapeUnescapedQuotesInStringValues(jsonSubStr);
-  
+
   // 1. Try standard JSON parse
   try {
     return JSON.parse(jsonSubStr);
@@ -221,12 +244,17 @@ async function callTool(
   timeoutMs?: number
 ): Promise<string> {
   const options = timeoutMs ? { timeout: timeoutMs } : undefined;
-  const result = await client.callTool({ name, arguments: toolArgs }, undefined, options);
-  const textContent = (result as any).content?.find((c: any) => c.type === "text")?.text;
-  if ((result as any).isError) {
-    return `Error: ${textContent ?? "Unknown tool error"}`;
+  try {
+    const result = await client.callTool({ name, arguments: toolArgs }, undefined, options);
+    const textContent = (result as any).content?.find((c: any) => c.type === "text")?.text;
+    if ((result as any).isError) {
+      return `Error: ${textContent ?? "Unknown tool error"}`;
+    }
+    return textContent ?? JSON.stringify(result);
+  } catch (err: any) {
+    const message = err?.message || String(err);
+    return `Error: ${name} failed${timeoutMs ? ` after ${timeoutMs}ms` : ""}: ${message}`;
   }
-  return textContent ?? JSON.stringify(result);
 }
 
 /**
@@ -238,31 +266,6 @@ async function callTool(
  * very short, on the nav/boilerplate blacklist, or whose URL equals the
  * current page URL.
  */
-const NAV_BOILERPLATE_PATTERNS = [
-  /^(home|all|more|menu|search|login|logout|sign\s*in|sign\s*up|register|account|profile|cart|wishlist|help|support|faq|contact|about|privacy|terms|cookie|sitemap)$/i,
-  /^(couldn['’]?t\s+play\s+content|playback\s+error|error\s*\d+|help\s*center)$/i,
-  /^(coming\s*soon|now\s*showing|now\s*playing|see\s*more|view\s*all|read\s*more|next|previous|prev|back|skip)$/i,
-  /^(en|vi|jp|ko|cn|fr|de|es|pt|ru|tr|it|ar)$/i,
-  /^[\s\-\u2013\u2014|•·]*$/,
-];
-
-const JUNK_URL_PATTERNS = [
-  /(^|\.)help\./i,
-  /\/help(\/|$)/i,
-  /\/support(\/|$)/i,
-  /\/faq(\/|$)/i,
-  /\/contact(\/|$)/i,
-  /\/privacy(\/|$)/i,
-  /\/terms(\/|$)/i,
-  /\/cookie/i,
-];
-
-function isNavLikeHeadline(headline: string): boolean {
-  const trimmed = headline.trim();
-  if (trimmed.length < 8) return true;
-  return NAV_BOILERPLATE_PATTERNS.some((re) => re.test(trimmed));
-}
-
 function isVideoMetricsGoal(goalText: string): boolean {
   const g = goalText.toLowerCase();
   const asksVideo = /(youtube|video|official|watch)/.test(g);
@@ -298,22 +301,13 @@ function hasVideoMetricsEvidence(text: string): boolean {
 }
 
 export function filterUsefulItems(
-  items: Array<{ headline?: string; text?: string; url?: string }>,
+  items: Array<{ headline?: string; text?: string; url?: string; urlConfidence?: "high" | "low" | "missing" }>,
   currentUrl: string,
-): Array<{ headline?: string; text?: string; url?: string }> {
-  return items.filter((item) => {
-    const headline = (item.headline || item.text || "").trim();
-    const bodyText = String(item.text ?? "").trim();
-    if (!headline) return false;
-    if (isNavLikeHeadline(headline)) return false;
-    if (/couldn['’]?t\s+play\s+content|playback\s+error|error\s*\d+/i.test(`${headline} ${bodyText}`)) {
-      return false;
-    }
-    const url = item.url;
-    if (url && url === currentUrl) return false;
-    if (url && JUNK_URL_PATTERNS.some((re) => re.test(url))) return false;
-    return true;
-  });
+  junkUrlPatterns?: string[],
+  articleUrlPatterns?: string[],
+  isNewsGoal?: boolean,
+): Array<{ headline?: string; text?: string; url?: string; urlConfidence?: "high" | "low" | "missing" }> {
+  return filterNewsItems(items, currentUrl, junkUrlPatterns, articleUrlPatterns, isNewsGoal);
 }
 
 /**
@@ -372,10 +366,16 @@ interface AgentState {
   currentPageType: string;
   currentContentSelectors: string[];
   focusedContent: string;       // latest focused content from analyze or extract
+  focusedContentSpilled: boolean;
+  focusedContentFile: string;
+  focusedContentChars: number;
+  focusedContentChunkChars: number;
+  focusedContentChunkCount: number;
   overallSummary: string;       // page summary from analyzer
   collectedData: string[];      // accumulated facts/items across steps
   consecutiveExtractionFailures: number;
   consecutiveClickFailures: number;  // track repeated click failures on same page
+  consecutiveEmptyArgFailures: number; // track repeated empty-args / arg-validation failures
   lastActionSignature: string;
   forcedReanalyzeUrl: string;
   analyzedUrls: Set<string>;    // URLs already analyzed (prevent repeated analyze_page)
@@ -388,12 +388,365 @@ interface AgentState {
   subTaskStepCount: number;     // steps consumed by the current sub-task
   subTaskFailureCount: number;  // consecutive failures for the current sub-task
   completedSubTasks: SubTask[];
+  // ── Skill and evaluation fields ──────────────────────────────────────────
+  skill: any | null;            // loaded DomainSkill from SkillManager
+  evaluationRetried: boolean;   // whether we already did one self-correction retry
+  newsListingRecoveryCount: number;
 }
 
 function clearStaleSelectors(state: AgentState) {
   state.collectedData = state.collectedData.filter(
     (fact) => !fact.startsWith("Clickable widget:") && !fact.startsWith("Date tab:") && !fact.startsWith("=== DATE/TIME TABS")
   );
+}
+
+function isNewsCollectionGoal(goalText: string): boolean {
+  return isNewsCollectionGoalHelper(goalText);
+}
+
+function truncateAtWordBoundary(text: string, maxChars: number): string {
+  return truncateAtWordBoundaryHelper(text, maxChars);
+}
+
+function getRequestedItemCount(state: AgentState): number | null {
+  const requested = state.plan?.outputSpec.itemCount ?? null;
+  return typeof requested === "number" && requested > 0 ? requested : null;
+}
+
+function getRequiredItemThreshold(requestedItemCount: number | null): number | null {
+  return getRequiredNewsItemThreshold(requestedItemCount);
+}
+
+function getCollectedFoundItemCount(state: AgentState): number {
+  return extractFoundItems(state.collectedData).length;
+}
+
+function getNewsQualityStatus(state: AgentState, goalText: string) {
+  return getNewsCollectionStatus({
+    goalText: state.plan?.sanitizedGoal || goalText,
+    requestedItemCount: getRequestedItemCount(state),
+    foundItemCount: getCollectedFoundItemCount(state),
+  });
+}
+
+function ingestAnalyzeResult(state: AgentState, parsed: any, goalText: string): { storedCount: number; filteredCount: number; totalCount: number } {
+  state.currentUrl = parsed.url || state.currentUrl;
+  state.currentPageType = parsed.pageType || "other";
+  state.currentContentSelectors = parsed.contentSelectors || [];
+  state.overallSummary = parsed.overallSummary || parsed.sections?.map((s: any) => s.description).join("; ") || "";
+  state.focusedContent = parsed.focusedContent || "";
+  state.focusedContentSpilled = !!parsed.focusedContentSpilled;
+  state.focusedContentFile = parsed.focusedContentFile || "";
+  state.focusedContentChars = Number(parsed.focusedContentChars ?? state.focusedContent.length);
+  state.focusedContentChunkChars = Number(parsed.focusedContentChunkChars ?? 0);
+  state.focusedContentChunkCount = Number(parsed.focusedContentChunkCount ?? 0);
+  state.consecutiveExtractionFailures = 0;
+  state.analyzedUrls.add(state.currentUrl);
+
+  if (parsed.overallSummary) {
+    const summaryFact = `Page "${state.currentUrl}": ${parsed.overallSummary.slice(0, 200)}`;
+    if (!state.collectedData.includes(summaryFact)) {
+      state.collectedData.push(summaryFact);
+    }
+  }
+
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  if (items.length === 0) {
+    return { storedCount: 0, filteredCount: 0, totalCount: 0 };
+  }
+
+  const isNewsGoal = isNewsCollectionGoal(state.plan?.sanitizedGoal || goalText);
+  const filtered = filterUsefulItems(
+    items,
+    state.currentUrl,
+    state.skill?.junkUrlPatterns || [],
+    state.skill?.articleUrlPatterns || [],
+    isNewsGoal,
+  );
+  const requested = getRequestedItemCount(state);
+  const capPerPage =
+    typeof requested === "number"
+      ? (isNewsGoal ? Math.min(requested * 2, 40) : Math.min(requested + 2, 20))
+      : 10;
+  const toStore = filtered.slice(0, capPerPage);
+
+  let storedCount = 0;
+  for (const item of toStore) {
+    const snippet = item.text ? ` — ${truncateAtWordBoundary(String(item.text), 200)}` : "";
+    const itemFact = `Found: ${item.headline || item.text || "item"}${snippet}${item.url ? ` (${item.url})` : ""}`;
+    if (!state.collectedData.includes(itemFact)) {
+      state.collectedData.push(itemFact);
+      storedCount++;
+    }
+  }
+
+  return {
+    storedCount,
+    filteredCount: items.length - filtered.length,
+    totalCount: items.length,
+  };
+}
+
+function ingestNavigationResult(state: AgentState, parsed: any): void {
+  state.currentUrl = parsed.finalUrl || parsed.url || state.currentUrl;
+  state.currentPageType = "unknown";
+  state.focusedContent = "";
+  state.focusedContentSpilled = false;
+  state.focusedContentFile = "";
+  state.focusedContentChars = 0;
+  state.focusedContentChunkChars = 0;
+  state.focusedContentChunkCount = 0;
+  state.overallSummary = "";
+  state.currentContentSelectors = [];
+  state.consecutiveClickFailures = 0;
+  clearStaleSelectors(state);
+  state.analyzedUrls.clear();
+  state.interactionCount = 0;
+  const navFact = `Navigated to: ${state.currentUrl}`;
+  if (!state.collectedData.includes(navFact)) {
+    state.collectedData.push(navFact);
+  }
+}
+
+function getFallbackNewsListingUrls(state: AgentState): string[] {
+  return getFallbackListingUrls(state.currentUrl, state.skill);
+}
+
+/**
+ * SERP escape: when the LLM is stuck on a search-results page (drifting,
+ * emitting empty args, or hallucinating tools), pick the next un-visited
+ * result URL from the collected `Found:` items and force a navigation.
+ *
+ * This handles the very common gemma failure mode where the model REASONS
+ * correctly about which URL to visit ("This MindStudio article looks good")
+ * but then emits `browser_navigate({})` with empty args — or hallucinates
+ * `click`. Re-analyzing the SERP doesn't help; the LLM has the info, it
+ * just can't fill the url field. The fix is to take the action on its
+ * behalf and let it continue from the article page.
+ *
+ * Returns `{ navigated: true, url, summary }` on a successful nav, or
+ * `{ navigated: false, ... }` when we're not on a SERP or there is no
+ * usable next URL.
+ */
+async function tryForceNavigateFromSerp(
+  client: Client,
+  state: AgentState,
+): Promise<{ navigated: boolean; url: string; summary: string }> {
+  if (state.currentPageType !== "search-results") {
+    return { navigated: false, url: "", summary: "" };
+  }
+  const items = extractFoundItems(state.collectedData);
+  const candidate = items.find((it) => {
+    if (!it.url) return false;
+    if (state.analyzedUrls.has(it.url)) return false;
+    // Skip the SERP's own google.com infrastructure links (privacy policy,
+    // preferences, feedback, etc.) — those are not real results.
+    if (/^https?:\/\/(?:www\.)?google\.[^/]+\/(?:search|preferences|policies|websearch|webhp|setprefs|advanced_search|intl)/.test(it.url)) {
+      return false;
+    }
+    if (/^https?:\/\/(?:policies|support|accounts)\.google\.[^/]+/.test(it.url)) {
+      return false;
+    }
+    return true;
+  });
+  if (!candidate) {
+    return { navigated: false, url: "", summary: "No un-visited result URL available on the current SERP." };
+  }
+  console.warn(`🚑 SERP escape: forcing browser_navigate to first un-visited result: ${candidate.url}`);
+  try {
+    const navResult = await callTool(client, "browser_navigate", { url: candidate.url }, 30_000);
+    if (navResult.startsWith("Error:")) {
+      return { navigated: false, url: candidate.url, summary: `Navigation failed: ${navResult.slice(0, 200)}` };
+    }
+    try {
+      ingestNavigationResult(state, cleanAndParseJson(navResult));
+    } catch {
+      // Even if we can't parse the JSON, the page has navigated; reflect the
+      // URL change so the next loop iteration is on a content page.
+      state.currentUrl = candidate.url;
+      state.currentPageType = "unknown";
+      state.analyzedUrls.add(candidate.url);
+    }
+    state.consecutiveEmptyArgFailures = 0;
+    return { navigated: true, url: candidate.url, summary: `Forced navigation to ${candidate.url}` };
+  } catch (err: any) {
+    return { navigated: false, url: candidate.url, summary: `Navigation error: ${err.message ?? String(err)}` };
+  }
+}
+
+/**
+ * Last-resort recovery when the LLM is clearly stuck (emitting hallucinated
+ * tools, empty args, or otherwise drifting). Instead of re-analyzing the
+ * page (which costs 60+s of LLM work and doesn't fix LLM drift — only fixes
+ * missing-interactives), we synthesize a final answer from whatever state
+ * was already collected and short-circuit the executor loop.
+ *
+ * Returns the synthesized answer string, or null when the state has no
+ * useful evidence to synthesize from (in which case the caller should fall
+ * back to its existing re-analyze recovery).
+ */
+async function tryStuckLLMRecovery(
+  client: Client,
+  state: AgentState,
+  goal: string,
+  model: string,
+  ollama: OllamaClient,
+): Promise<string | null> {
+  const hasSummary = !!(state.overallSummary && state.overallSummary.trim());
+  const hasFocused = !!(state.focusedContent && state.focusedContent.trim());
+  const foundItems = extractFoundItems(state.collectedData);
+  if (!hasSummary && !hasFocused && foundItems.length === 0) {
+    return null;
+  }
+  // SERP guard: if the only page we've analyzed is a search-results page,
+  // synth from it is meaningless — the SERP is a list of LINKS, not the
+  // actual evidence. Synthesizing produces "no specific facts present" /
+  // "see these links" responses that don't answer the user's question.
+  // Bail and let the executor fall through to the LLM-guidance path so the
+  // next turn can pick browser_navigate on one of the result URLs.
+  const onlyAnalyzedSerp =
+    state.currentPageType === "search-results" &&
+    state.analyzedUrls.size <= 1;
+  if (onlyAnalyzedSerp) {
+    console.warn(
+      `⚠️ Emergency synth skipped: current page is a SERP and no article ` +
+        `pages have been analyzed yet. Falling back to LLM guidance so the ` +
+        `next turn can browser_navigate to a result URL.`,
+    );
+    return null;
+  }
+  console.warn(
+    `⚠️ LLM appears stuck. Attempting emergency synthesis from current state ` +
+      `(summary=${hasSummary}, focusedChars=${state.focusedContent.length}, foundItems=${foundItems.length}).`,
+  );
+  try {
+    const built = await runDeepResearch({
+      goal: state.plan?.sanitizedGoal ?? goal,
+      collectedData: state.collectedData,
+      currentUrl: state.currentUrl,
+      model,
+      ollama,
+      callTool: (name, args, timeoutMs) => callTool(client, name, args, timeoutMs),
+      // Skip fan-out entirely — we want a FAST recovery, not another 4-page
+      // tour. The current page is the anchor and the only evidence we use.
+      maxPages: 0,
+      skipUrls: state.analyzedUrls,
+      goalKeywords: state.plan?.entities
+        ? [
+            ...state.plan.entities.movies,
+            ...state.plan.entities.cinemas,
+            ...state.plan.entities.cities,
+            ...state.plan.entities.otherTargets,
+          ]
+        : [],
+      currentPagePayload: {
+        pageType: state.currentPageType || undefined,
+        overallSummary: state.overallSummary || undefined,
+        focusedContent: state.focusedContent || undefined,
+        items: foundItems.slice(0, 8).map((it) => ({
+          headline: it.headline,
+          text: it.snippet,
+          url: it.url,
+        })),
+      },
+      onProgress: (msg) => console.log(msg),
+    });
+    if (built && built.answer.trim().length > 0) {
+      console.log(`✅ Emergency synth succeeded via ${built.llmCallCount} LLM call(s).`);
+      return built.answer;
+    }
+  } catch (err: any) {
+    console.warn(`⚠️ Emergency synth failed: ${err.message ?? String(err)}`);
+  }
+  return null;
+}
+
+async function attemptNewsListingRecovery(
+  client: Client,
+  state: AgentState,
+  goalText: string,
+): Promise<{ attempted: boolean; recovered: boolean; summary: string }> {
+  const quality = getNewsQualityStatus(state, goalText);
+  if (!quality.shortfall || !quality.requestedItemCount) {
+    return { attempted: false, recovered: false, summary: "No news shortfall detected." };
+  }
+  if (state.newsListingRecoveryCount >= 4) {
+    return {
+      attempted: false,
+      recovered: false,
+      summary: `Recovery budget exhausted (${quality.foundItemCount}/${quality.requestedItemCount} items).`,
+    };
+  }
+
+  state.newsListingRecoveryCount++;
+  const beforeCount = quality.foundItemCount;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await callTool(
+      client,
+      "browser_evaluate_js",
+      {
+        script: "const before = Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0); window.scrollTo(0, before); await new Promise(r => setTimeout(r, 1500)); const after = Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0); return { before, after, grew: after > before + 50, scrollY: window.scrollY };",
+      },
+      10000,
+    );
+
+    const analyzeResult = await callTool(client, "browser_analyze_page", { maxChunks: 8, forceReanalyze: true }, 30000);
+    if (analyzeResult.startsWith("Error:")) {
+      break;
+    }
+
+    try {
+      clearStaleSelectors(state);
+      const parsed = cleanAndParseJson(analyzeResult);
+      const stats = ingestAnalyzeResult(state, parsed, goalText);
+      const afterCount = getCollectedFoundItemCount(state);
+      if (stats.storedCount > 0 && quality.requiredThreshold && afterCount >= quality.requiredThreshold) {
+        return {
+          attempted: true,
+          recovered: true,
+          summary: `Recovered via infinite scroll (${beforeCount} → ${afterCount} items).`,
+        };
+      }
+    } catch {
+      break;
+    }
+  }
+
+  for (const url of getFallbackNewsListingUrls(state).slice(0, 2)) {
+    const navResult = await callTool(client, "browser_navigate", { url }, 20000);
+    if (navResult.startsWith("Error:")) continue;
+    try {
+      ingestNavigationResult(state, cleanAndParseJson(navResult));
+    } catch {
+      continue;
+    }
+
+    const analyzeResult = await callTool(client, "browser_analyze_page", { maxChunks: 8 }, 30000);
+    if (analyzeResult.startsWith("Error:")) continue;
+    try {
+      clearStaleSelectors(state);
+      const parsed = cleanAndParseJson(analyzeResult);
+      ingestAnalyzeResult(state, parsed, goalText);
+      const afterCount = getCollectedFoundItemCount(state);
+      if (quality.requiredThreshold && afterCount >= quality.requiredThreshold) {
+        return {
+          attempted: true,
+          recovered: true,
+          summary: `Recovered via fallback listing page ${url} (${beforeCount} → ${afterCount} items).`,
+        };
+      }
+    } catch {
+      // Ignore and continue to the next candidate.
+    }
+  }
+
+  const afterCount = getCollectedFoundItemCount(state);
+  return {
+    attempted: true,
+    recovered: afterCount > beforeCount,
+    summary: `Recovery attempted but still below threshold (${afterCount}/${quality.requestedItemCount} items).`,
+  };
 }
 
 function extractGoalKeywords(goal: string): string[] {
@@ -423,7 +776,7 @@ function scoreInteractiveElement(el: any, keywords: string[]): number {
   const elOnclick = (el.onclick || "").toLowerCase();
   const elHref = (el.href || "").toLowerCase();
   const elCss = (el.cssSelector || "").toLowerCase();
-  
+
   const haystack = `${elText} ${elId} ${elOnclick} ${elHref} ${elCss}`;
 
   for (const keyword of keywords) {
@@ -449,6 +802,71 @@ function scoreInteractiveElement(el: any, keywords: string[]): number {
   return score;
 }
 
+function buildFocusedContentForPrompt(state: AgentState): string {
+  const promptBudget = Math.max(1000, config.content.focusedContentPromptChars);
+  const perChunk = Math.max(500, config.content.focusedContentPromptChunkChars);
+  const maxChunks = Math.max(1, config.content.focusedContentPromptMaxChunks);
+
+  let source = state.focusedContent || "";
+  if (state.focusedContentSpilled && state.focusedContentFile) {
+    try {
+      if (fs.existsSync(state.focusedContentFile)) {
+        source = fs.readFileSync(state.focusedContentFile, "utf8");
+      }
+    } catch (err: any) {
+      console.warn(`⚠️ Failed to read spilled focused content file (${state.focusedContentFile}): ${err.message}`);
+    }
+  }
+
+  if (!source) return "";
+  if (source.length <= promptBudget) {
+    return source;
+  }
+
+  // Smart chunking: split on semantic section boundaries (headings, HR, blank-line
+  // separated blocks) so each chunk carries complete context. This prevents the LLM
+  // from seeing a link detached from its section heading and mis-classifying it.
+  const sections = source.split(/(?=^#{1,3}\s|\n---\n|\n\*\*\*\n)/m).filter(Boolean);
+
+  if (sections.length <= 1) {
+    // Fallback: no clear section boundaries — use stride-based sampling
+    const sampleCount = Math.min(maxChunks, Math.max(2, Math.ceil(promptBudget / perChunk)));
+    const stride = Math.max(perChunk, Math.floor((source.length - perChunk) / Math.max(sampleCount - 1, 1)));
+    const sampled: string[] = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const start = i === sampleCount - 1
+        ? Math.max(0, source.length - perChunk)
+        : Math.min(i * stride, Math.max(0, source.length - perChunk));
+      const end = Math.min(source.length, start + perChunk);
+      sampled.push(`\n[Chunk ${i + 1}/${sampleCount}]\n${source.slice(start, end)}`);
+    }
+    return sampled.join("\n").slice(0, promptBudget);
+  }
+
+  // Pick sections that fit within the budget, prioritizing longer sections
+  // (more content-rich) while preserving document order.
+  const scored = sections.map((s, idx) => ({ text: s, idx, len: s.length }));
+  scored.sort((a, b) => b.len - a.len); // longest first
+
+  const picked: { text: string; idx: number }[] = [];
+  let totalLen = 0;
+  for (const sec of scored) {
+    if (picked.length >= maxChunks) break;
+    const addLen = Math.min(sec.len, perChunk);
+    if (totalLen + addLen > promptBudget) continue;
+    picked.push({ text: sec.text.slice(0, perChunk), idx: sec.idx });
+    totalLen += addLen;
+  }
+
+  // Restore document order so context reads naturally
+  picked.sort((a, b) => a.idx - b.idx);
+
+  return picked
+    .map((p, i) => `\n[Section ${i + 1}/${picked.length}]\n${p.text}`)
+    .join("\n")
+    .slice(0, promptBudget);
+}
+
 function buildPrompt(state: AgentState, step: number): string {
   const historyStr = state.history
     .slice(-5) // only last 5 steps to save tokens
@@ -472,8 +890,9 @@ function buildPrompt(state: AgentState, step: number): string {
 
   // On the final summarize step, omit focusedContent (it's just the last page;
   // the real data is in collectedData above) to save context space.
-  const focusedBlock = (!isFinalSummarizeStep && state.focusedContent)
-    ? `\nFocused Page Content:\n${state.focusedContent.slice(0, 8000)}`
+  const focusedForPrompt = !isFinalSummarizeStep ? buildFocusedContentForPrompt(state) : "";
+  const focusedBlock = focusedForPrompt
+    ? `\nFocused Page Content${state.focusedContentSpilled ? ` (chunk-sampled from ${state.focusedContentChars} chars)` : ""}:\n${focusedForPrompt}`
     : "";
 
   const dateStr = new Date().toLocaleDateString("en-US", {
@@ -553,10 +972,16 @@ async function runAgent() {
     currentPageType: "unknown",
     currentContentSelectors: [],
     focusedContent: "",
+    focusedContentSpilled: false,
+    focusedContentFile: "",
+    focusedContentChars: 0,
+    focusedContentChunkChars: 0,
+    focusedContentChunkCount: 0,
     overallSummary: "",
     collectedData: [],
     consecutiveExtractionFailures: 0,
     consecutiveClickFailures: 0,
+    consecutiveEmptyArgFailures: 0,
     lastActionSignature: "",
     forcedReanalyzeUrl: "",
     analyzedUrls: new Set<string>(),
@@ -568,7 +993,22 @@ async function runAgent() {
     subTaskStepCount: 0,
     subTaskFailureCount: 0,
     completedSubTasks: [],
+    skill: null,
+    evaluationRetried: false,
+    newsListingRecoveryCount: 0,
   };
+
+  // ---------------------------------------------------------------------------
+  // Load domain skill (if available) for junk URL pattern checking
+  // ---------------------------------------------------------------------------
+  const skillManager = new SkillManager();
+  // We don't know the domain yet, so we'll load it after first navigation
+  // For now, just initialize to null; it will be populated after we navigate
+
+  // Tracking for post-run evaluation
+  let finalAnswer = "";
+  let finalAnswerClean = ""; // after retry, if applicable
+  const startTimeMs = Date.now();
 
   // ---------------------------------------------------------------------------
   // Pre-flight: run the GoalPlanner before the step loop
@@ -627,6 +1067,7 @@ async function runAgent() {
       if (canUseChunkedBuilder) {
         console.log(`📦 Final step has ${foundItemCount} items — using chunked answer builder (bypassing single-call LLM).`);
         try {
+          const isNewsGoalForBuilder = !!(state.plan && /news|article|list|summarize|find/i.test(state.plan.sanitizedGoal || goal));
           const built = await buildChunkedAnswer({
             goal: state.plan?.sanitizedGoal ?? goal,
             collectedData: state.collectedData,
@@ -639,6 +1080,7 @@ async function runAgent() {
             includeIntro: false,
             maxItems: state.plan?.outputSpec.itemCount ?? null,
             format: state.plan?.outputSpec.format === "table" ? "table" : "list",
+            requireUrl: isNewsGoalForBuilder,
             onProgress: (msg) => console.log(msg),
           });
           if (built && built.answer.length > 0) {
@@ -653,6 +1095,89 @@ async function runAgent() {
           }
         } catch (chunkErr: any) {
           console.warn(`⚠️ Chunked answer builder failed: ${chunkErr.message}. Falling back to normal final-step LLM call.`);
+        }
+      }
+
+      // ----------------------------------------------------------------
+      // Deep-research fan-out: when the goal is open-ended (no item count,
+      // no table requested — e.g. "find information about Alphaus Cloud")
+      // and we already accumulated several same-host URLs, single-call
+      // synthesis over `Found:` snippets reads like a flat dump. Instead,
+      // visit the top-N high-value sub-pages, micro-summarize each, then
+      // run ONE bounded LLM call to produce a structured prose answer.
+      // Each tool call is sync so RAM pressure stays predictable.
+      // ----------------------------------------------------------------
+      const wantsOpenEndedSummary =
+        state.plan !== null &&
+        !asksVideoMetrics &&
+        (state.plan.outputSpec.format === "summary" || state.plan.outputSpec.format === "auto") &&
+        (state.plan.outputSpec.itemCount === null || state.plan.outputSpec.itemCount === 0);
+      const canRunDeepResearch =
+        isFinalSubTask &&
+        !canUseChunkedBuilder &&
+        wantsOpenEndedSummary &&
+        foundItemCount >= 3 &&
+        !!state.currentUrl;
+      if (canRunDeepResearch && !decision) {
+        console.log(`🔬 Final step: deep-research fan-out (no item count, summary goal, ${foundItemCount} items collected).`);
+        try {
+          // Pass planner entities so the URL scorer biases toward goal-relevant
+          // paths (e.g. "lynk-co-08" slugs over generic "/oto-xe-may" hubs).
+          const planEntities = state.plan?.entities;
+          const goalKeywords: string[] = planEntities
+            ? [
+                ...planEntities.movies,
+                ...planEntities.cinemas,
+                ...planEntities.cities,
+                ...planEntities.otherTargets,
+              ]
+            : [];
+          const built = await runDeepResearch({
+            goal: state.plan?.sanitizedGoal ?? goal,
+            collectedData: state.collectedData,
+            currentUrl: state.currentUrl,
+            model,
+            ollama,
+            callTool: (name, args, timeoutMs) => callTool(client, name, args, timeoutMs),
+            maxPages: 4,
+            skipUrls: state.analyzedUrls,
+            goalKeywords,
+            // Hand the already-analyzed current page to deep-research as
+            // PRIMARY evidence. Without this, the synth LLM would only see
+            // whichever sub-page the fan-out picked — and in cases where the
+            // executor already landed on the correct entity page (e.g.
+            // vnexpress /lynk-co-08-311) the fan-out picks generic parent
+            // listings and answers from the WRONG page.
+            currentPagePayload: state.overallSummary || state.focusedContent
+              ? {
+                  pageType: state.currentPageType || undefined,
+                  overallSummary: state.overallSummary || undefined,
+                  focusedContent: state.focusedContent || undefined,
+                  // Use the same `Found:` items the executor already parsed
+                  // for this page — they carry headlines + URLs the synth
+                  // LLM can cite verbatim.
+                  items: extractFoundItems(state.collectedData)
+                    .slice(0, 8)
+                    .map((it) => ({
+                      headline: it.headline,
+                      text: it.snippet,
+                      url: it.url,
+                    })),
+                }
+              : undefined,
+            onProgress: (msg) => console.log(msg),
+          });
+          if (built && built.answer.length > 0 && built.pagesVisited > 0) {
+            console.log(`✅ Deep research synthesized answer: visited ${built.pagesVisited} pages via ${built.llmCallCount} LLM call(s).`);
+            decision = {
+              reasoning: `Deep research visited ${built.pagesVisited} sub-pages and synthesized a structured summary.`,
+              action: "complete",
+              arguments: { answer: built.answer },
+            };
+            attempts = maxGenerateAttempts;
+          }
+        } catch (deepErr: any) {
+          console.warn(`⚠️ Deep research failed: ${deepErr.message}. Falling back to normal final-step LLM call.`);
         }
       }
 
@@ -684,7 +1209,7 @@ async function runAgent() {
           break; // Succeeded in generating and parsing!
         } catch (err: any) {
           console.warn(`⚠️ Generation/Parse attempt ${attempts} failed: ${err.message}`);
-          
+
           if (attempts >= maxGenerateAttempts) {
             // Log the failure files on the final attempt
             const failDir = path.join(repoRoot, "debug-json-failures");
@@ -692,6 +1217,22 @@ async function runAgent() {
             const logPath = path.join(failDir, `step-${step}-failed.txt`);
             fs.writeFileSync(logPath, responseText || "", "utf8");
             console.error(`❌ All JSON generation/parse attempts failed. Raw response saved to debug-json-failures/step-${step}-failed.txt`);
+
+            // Before throwing fatal, try the emergency synthesis from
+            // already-collected state. The model giving up on JSON output
+            // doesn't mean we have to give up on the user — if we have
+            // analyzed pages + `Found:` items, the deep-research synth path
+            // can still produce a useful answer.
+            const recovered = await tryStuckLLMRecovery(client, state, goal, model, ollama);
+            if (recovered) {
+              console.log(`✅ Recovered from JSON parse failure via emergency synth.`);
+              decision = {
+                reasoning: "Emergency synthesis after LLM JSON parse failure.",
+                action: "complete",
+                arguments: { answer: recovered },
+              };
+              break; // exit the attempts loop; outer complete handler will run
+            }
             throw err;
           }
 
@@ -699,6 +1240,11 @@ async function runAgent() {
           // 1. Truncate focused content in state
           if (state.focusedContent.length > 2000) {
             state.focusedContent = state.focusedContent.slice(0, 2000);
+            state.focusedContentChars = state.focusedContent.length;
+            state.focusedContentSpilled = false;
+            state.focusedContentFile = "";
+            state.focusedContentChunkChars = 0;
+            state.focusedContentChunkCount = 0;
             console.warn(`🧹 Truncated focusedContent to 2000 chars.`);
           }
           // 2. Remove the oldest items in history
@@ -737,7 +1283,7 @@ async function runAgent() {
         }
       }
 
-      console.log(`👉 ${decision.reasoning}`);
+      console.log(`👉 ${decision.reasoning ?? `(no reasoning) action=${decision.action}`}`);
       console.log(`🎬 ${decision.action}(${JSON.stringify(decision.arguments || {})})`);
 
       // --- Guard: premature or placeholder "complete" ---
@@ -782,7 +1328,7 @@ async function runAgent() {
             ? "placeholder answer detected"
             : isMissingRequestedMetrics
               ? "missing required video metrics (likes/views/release date)"
-            : `${remainingSubTasks} sub-task(s) remaining, answer too short or missing`;
+              : `${remainingSubTasks} sub-task(s) remaining, answer too short or missing`;
           console.warn(`⚠️ Complete blocked (${reason}). ${isPlaceholder ? "LLM must write the actual content." : "Forcing sub-task advance."}`);
 
           if (isPlaceholder && state.collectedData.length > 0) {
@@ -817,10 +1363,19 @@ async function runAgent() {
 
       // --- Handle complete ---
       if (decision.action === "complete") {
+        const quality = getNewsQualityStatus(state, goal);
+        if (quality.shortfall) {
+          console.warn(`⚠️ Blocking premature complete: ${quality.foundItemCount}/${quality.requestedItemCount} items collected; need at least ${quality.requiredThreshold}.`);
+          const recovery = await attemptNewsListingRecovery(client, state, goal);
+          state.history.push({ step, action: "blocked_complete", result: recovery.summary });
+          console.log(`🔁 ${recovery.summary}`);
+          continue;
+        }
+        finalAnswer = decision.arguments?.answer || decision.reasoning;
         console.log("\n==================================================");
         console.log("🎉 Goal Reached!");
         console.log("==================================================");
-        console.log(decision.arguments?.answer || decision.reasoning);
+        console.log(finalAnswer);
         console.log("==================================================\n");
         break;
       }
@@ -1021,7 +1576,141 @@ async function runAgent() {
       if (!validTools.includes(decision.action)) {
         console.warn(`⚠️ Hallucinated tool detected: "${decision.action}". Returning guidance to model.`);
         resultText = `Error: Tool "${decision.action}" does not exist. You must ONLY call one of the following valid tools: ${validTools.join(", ")}. If you have the answer and want to finish, use "complete" with the "answer" argument.`;
+        // Treat a hallucinated tool the same as empty-args for the loop guard:
+        // both are signs the LLM is drifting. We want the recovery (synthesize
+        // from collected state) to trigger after a small number of these, not
+        // wait through a long alternating sequence of `click({})` / `browser_get_content({})`.
+        state.consecutiveEmptyArgFailures += 1;
+        console.warn(`⚠️ Drift counter: ${state.consecutiveEmptyArgFailures} consecutive bad calls.`);
+        // Only fire emergency synth after >=2 consecutive bad calls — same
+        // threshold the empty-args branch uses. A single hallucination is
+        // common (gemma occasionally emits `click` instead of `browser_interact`)
+        // and a SINGLE guidance message in the next prompt is usually enough
+        // to recover. Firing synth on the very first hallucination caused a
+        // regression where step 3 of a multi-step plan produced an empty
+        // "no evidence" answer from a SERP page that had nothing to synthesize.
+        if (state.consecutiveEmptyArgFailures >= 2) {
+          // SERP escape first: if we're stuck on a search-results page, the
+          // most useful action is to navigate to a real result URL — synth
+          // from a SERP is meaningless (it's just a list of links). Try this
+          // before the synth recovery; if it succeeds, the next loop turn
+          // starts on an actual content page.
+          const serpEscape = await tryForceNavigateFromSerp(client, state);
+          if (serpEscape.navigated) {
+            resultText = `${resultText}\n\n--- SERP escape: ${serpEscape.summary} ---\nThe browser has been navigated for you. On the next turn, call browser_analyze_page to inspect the new page.`;
+            state.history.push({ step, action: "serp_escape_navigate", result: serpEscape.summary });
+            console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+            await captureDebugScreenshot(client, step, "serp_escape_navigate");
+            continue;
+          }
+          const recovered = await tryStuckLLMRecovery(
+            client,
+            state,
+            goal,
+            model,
+            ollama,
+          );
+          if (recovered) {
+            finalAnswer = recovered;
+            console.log("\n==================================================");
+            console.log("🎉 Goal Reached (emergency synth from current state)!");
+            console.log("==================================================");
+            console.log(finalAnswer);
+            console.log("==================================================\n");
+            break;
+          }
+        }
       } else {
+        // --- Pre-flight argument validation ---
+        // Catches the very common LLM failure mode "browser_interact({})" /
+        // "browser_navigate({})" BEFORE the MCP layer returns a noisy zod
+        // error. Three benefits over letting MCP fail:
+        //   1. Specific repair hint per tool (which arg, which tool to call
+        //      first to discover the right value).
+        //   2. We can track consecutive empty-args calls and force a
+        //      browser_analyze_page refresh after two in a row — that's the
+        //      observed loop in the user logs ("interact({}) → get_content
+        //      → interact({}) → ...").
+        //   3. Saves an MCP round-trip on every wasted step.
+        const argError = validateToolArgs(decision.action, (decision.arguments ?? {}) as Record<string, unknown>);
+        if (argError) {
+          state.consecutiveEmptyArgFailures += 1;
+          // Show the ACTUAL args the LLM passed (truncated). Previously this
+          // logged "({})" which was misleading when the args were the wrong
+          // shape but non-empty (e.g. browser_extract_section({selectors:[...]})
+          // vs the legacy section-name validator). The real args help debug
+          // recurring shape mistakes.
+          const argsPreview = JSON.stringify(decision.arguments ?? {}).slice(0, 200);
+          console.warn(`⚠️ Tool args invalid (${state.consecutiveEmptyArgFailures} in a row): ${decision.action}(${argsPreview})`);
+
+          // After 2 consecutive empty-args (or hallucinated-tool) failures the
+          // LLM is clearly stuck. Prefer synthesizing a final answer from
+          // already-collected state over re-analyzing the page — re-analyze
+          // costs 60+s of LLM work and doesn't fix LLM DRIFT, only fixes
+          // missing-interactives. If we have no analyzed state at all, fall
+          // back to the old force-reanalyze behavior.
+          if (
+            state.consecutiveEmptyArgFailures >= 2 &&
+            state.currentUrl &&
+            state.currentUrl !== "about:blank"
+          ) {
+            // SERP escape first — same rationale as the hallucinated-tool
+            // branch. The LLM keeps emitting `browser_navigate({})` or
+            // `browser_interact({})` while we're on a Google SERP; instead
+            // of force-reanalyzing the SERP (which gives the LLM the same
+            // view it just had), pick the next un-visited result URL and
+            // navigate there. The article page will give the next LLM turn
+            // real content to work with.
+            const serpEscape = await tryForceNavigateFromSerp(client, state);
+            if (serpEscape.navigated) {
+              resultText = `${argError}\n\n--- SERP escape: ${serpEscape.summary} ---\nThe browser has been navigated for you. On the next turn, call browser_analyze_page to inspect the new page.`;
+              state.history.push({ step, action: "serp_escape_navigate", result: serpEscape.summary });
+              console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+              await captureDebugScreenshot(client, step, "serp_escape_navigate");
+              continue;
+            }
+            const recovered = await tryStuckLLMRecovery(
+              client,
+              state,
+              goal,
+              model,
+              ollama,
+            );
+            if (recovered) {
+              finalAnswer = recovered;
+              console.log("\n==================================================");
+              console.log("🎉 Goal Reached (emergency synth from current state)!");
+              console.log("==================================================");
+              console.log(finalAnswer);
+              console.log("==================================================\n");
+              break;
+            }
+            // No usable state to synthesize from → fall back to forcing a
+            // fresh page analysis so the next LLM turn has a clean view.
+            console.warn(`⚠️ Forcing browser_analyze_page(forceReanalyze=true) to break the empty-args loop.`);
+            try {
+              const refresh = await callTool(
+                client,
+                "browser_analyze_page",
+                { maxChunks: 4, forceReanalyze: true },
+                60_000,
+              );
+              resultText = `${argError}\n\n--- Forced page re-analysis (use interactives[] from this output to fill the required argument): ---\n${refresh.slice(0, 4000)}`;
+            } catch (refreshErr: any) {
+              resultText = `${argError}\n\n(Also tried to force-refresh page analysis but it failed: ${refreshErr.message})`;
+            }
+            state.consecutiveEmptyArgFailures = 0;
+          } else {
+            resultText = argError;
+          }
+          state.history.push({ step, action: decision.action, result: resultText });
+          console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+          await captureDebugScreenshot(client, step, decision.action);
+          continue;
+        }
+        // Reset counter on any well-formed tool call.
+        state.consecutiveEmptyArgFailures = 0;
+
         console.log(`📞 Calling ${decision.action}...`);
         // browser_analyze_page involves many LLM calls — give it up to 10 minutes
         const toolTimeout = decision.action === "browser_analyze_page" ? 600_000 : 60_000;
@@ -1046,13 +1735,27 @@ async function runAgent() {
         if (decision.action === "browser_navigate" || decision.action === "browser_search") {
           // Reset page context for new page
           state.currentUrl = parsed.finalUrl || parsed.pageUrl || parsed.url || state.currentUrl;
+
+          // Load skill for this domain (used for junk pattern checking)
+          try {
+            const domain = state.currentUrl.split("://")[1]?.split("/")[0];
+            if (domain) {
+              state.skill = skillManager.loadSkill(domain);
+              if (state.skill && state.skill.junkUrlPatterns && state.skill.junkUrlPatterns.length > 0) {
+                console.log(`🛡️ Loaded skill for ${domain}: ${state.skill.junkUrlPatterns.length} junk patterns`);
+              }
+            }
+          } catch {
+            // Ignore skill loading errors
+          }
+
           state.overallSummary = "";
           state.currentContentSelectors = [];
           state.consecutiveClickFailures = 0;  // reset click failures on new page
           clearStaleSelectors(state);
           state.analyzedUrls.clear();
           state.interactionCount = 0;
-          
+
           if (decision.action === "browser_search") {
             state.currentPageType = "search-results";
             const blocks: string[] = [];
@@ -1069,9 +1772,19 @@ async function runAgent() {
               blocks.push(`### Search Results\n${resList}`);
             }
             state.focusedContent = blocks.join("\n\n");
+            state.focusedContentSpilled = false;
+            state.focusedContentFile = "";
+            state.focusedContentChars = state.focusedContent.length;
+            state.focusedContentChunkChars = 0;
+            state.focusedContentChunkCount = 0;
           } else {
             state.currentPageType = "unknown";
             state.focusedContent = "";
+            state.focusedContentSpilled = false;
+            state.focusedContentFile = "";
+            state.focusedContentChars = 0;
+            state.focusedContentChunkChars = 0;
+            state.focusedContentChunkCount = 0;
           }
           // Auto-memory: store navigation fact
           const navFact = `Navigated to: ${state.currentUrl}`;
@@ -1088,6 +1801,11 @@ async function runAgent() {
           state.currentContentSelectors = parsed.contentSelectors || [];
           state.overallSummary = parsed.overallSummary || parsed.sections?.map((s: any) => s.description).join("; ") || "";
           state.focusedContent = parsed.focusedContent || "";
+          state.focusedContentSpilled = !!parsed.focusedContentSpilled;
+          state.focusedContentFile = parsed.focusedContentFile || "";
+          state.focusedContentChars = Number(parsed.focusedContentChars ?? state.focusedContent.length);
+          state.focusedContentChunkChars = Number(parsed.focusedContentChunkChars ?? 0);
+          state.focusedContentChunkCount = Number(parsed.focusedContentChunkCount ?? 0);
           state.consecutiveExtractionFailures = 0;
           state.analyzedUrls.add(state.currentUrl);  // track analyzed URLs
           if (decision.arguments?.forceReanalyze) {
@@ -1095,6 +1813,11 @@ async function runAgent() {
             state.forceReanalyzeCount.set(
               state.currentUrl,
               (state.forceReanalyzeCount.get(state.currentUrl) ?? 0) + 1,
+            );
+          }
+          if (state.focusedContentSpilled) {
+            console.log(
+              `📦 Focused content spilled: ${state.focusedContentChars} chars across ${state.focusedContentChunkCount} chunks (${state.focusedContentChunkChars} chars/chunk), preview in memory.`
             );
           }
           // Auto-memory: store page summary and items as facts
@@ -1105,26 +1828,15 @@ async function runAgent() {
             }
           }
           if (parsed.items && parsed.items.length > 0) {
-            const filtered = filterUsefulItems(parsed.items, state.currentUrl);
-            // Cap auto-stored items at the user-requested count (+2 safety margin)
-            // so a goal like "list 5 news" never bloats memory with 10 items.
-            const requested = state.plan?.outputSpec.itemCount ?? null;
-            const capPerPage =
-              typeof requested === "number" && requested > 0
-                ? Math.min(requested + 2, 20)
+            const stats = ingestAnalyzeResult(state, parsed, goal);
+            if (stats.totalCount > 0 && stats.storedCount > 0) {
+              const requested = getRequestedItemCount(state);
+              const capPerPage = typeof requested === "number"
+                ? (isNewsCollectionGoal(state.plan?.sanitizedGoal || goal) ? Math.min(requested * 2, 40) : Math.min(requested + 2, 20))
                 : 10;
-            const toStore = filtered.slice(0, capPerPage);
-            for (const item of toStore) {
-              const snippet = item.text ? ` — ${String(item.text).slice(0, 200)}` : "";
-              const itemFact = `Found: ${item.headline || item.text || 'item'}${snippet}${item.url ? ` (${item.url})` : ''}`;
-              if (!state.collectedData.includes(itemFact)) {
-                state.collectedData.push(itemFact);
-              }
-            }
-            if (filtered.length > 0) {
-              console.log(`🧠 Auto-stored ${toStore.length} item facts from page analysis (filtered ${parsed.items.length - filtered.length} junk${requested ? `, capped at ${capPerPage} per user request of ${requested}` : ""}).`);
-            } else if (parsed.items.length > 0) {
-              console.log(`🧹 Filtered out all ${parsed.items.length} items as junk (nav links / boilerplate).`);
+              console.log(`🧠 Auto-stored ${stats.storedCount} item facts from page analysis (filtered ${stats.filteredCount} junk${requested ? `, capped at ${capPerPage} per user request of ${requested}` : ""}).`);
+            } else if (stats.totalCount > 0) {
+              console.log(`🧹 Filtered out all ${stats.totalCount} items as junk (nav links / boilerplate).`);
             }
           }
           // Auto-memory: surface the REAL selectors for interactive widgets
@@ -1139,9 +1851,9 @@ async function runAgent() {
             // "#cgv20260706" — surface them as a SEPARATE prominent fact with
             // the date spelled out so the LLM can map "July 6, 2026" → "#cgv20260706".
             const DATE_RE = /(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/;
-            const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-            const fullMonthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-            
+            const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            const fullMonthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
             let goalKeywords = extractGoalKeywords(goal);
             const goalLower = goal.toLowerCase();
             const today = new Date();
@@ -1157,7 +1869,7 @@ async function runAgent() {
               const monthIndex = parseInt(mo, 10) - 1;
               const humanMonth = monthNames[monthIndex];
               const human = `${humanMonth} ${parseInt(d, 10)}, ${y}`;
-              
+
               let score = 0;
               // Score based on month match
               if (goalLower.includes(humanMonth.toLowerCase()) || goalLower.includes(fullMonthNames[monthIndex].toLowerCase())) {
@@ -1178,7 +1890,7 @@ async function runAgent() {
               const elementDate = new Date(parseInt(y, 10), monthIndex, dayNum);
               const diffTime = elementDate.getTime() - today.getTime();
               const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-              
+
               if (goalLower.includes("next week") || goalLower.includes("tuần sau")) {
                 if (diffDays >= 1 && diffDays <= 8) {
                   score += 15;
@@ -1187,7 +1899,7 @@ async function runAgent() {
 
               const fact = `Date tab: ${human} → click selector "${el.cssSelector}"`
                 + (el.onclick ? ` (onclick=${el.onclick})` : "");
-              
+
               scoredDateTabs.push({ fact, selector: el.cssSelector, score, diffDays });
             }
 
@@ -1248,7 +1960,7 @@ async function runAgent() {
           }
           const src = parsed.source === "skill-cache" ? "⚡ from skill cache" : `🔬 fresh (${parsed.chunksAnalyzed} chunks)`;
           console.log(`🗺️ Page map built ${src}: type="${state.currentPageType}", ${state.currentContentSelectors.length} content selectors`);
-          console.log(`📝 Focused content: ${state.focusedContent.length} chars`);
+          console.log(`📝 Focused content: ${state.focusedContentChars} chars`);
 
         } else if (decision.action === "browser_extract_section") {
           // Targeted extraction — update focused content with the extracted sections
@@ -1257,6 +1969,11 @@ async function runAgent() {
             .filter((s: any) => s.content && s.content !== "(no elements matched)")
             .map((s: any) => `### ${s.selector}\n${s.content}`)
             .join("\n\n");
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = state.focusedContent.length;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
           const failedBySignals =
             parsed.likelyStaleSelectors === true
             || (parsed.totalMatchedElements ?? 0) === 0
@@ -1273,9 +1990,19 @@ async function runAgent() {
           // Fallback full content
           state.currentUrl = parsed.activeUrl || state.currentUrl;
           state.focusedContent = parsed.content || "";
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = state.focusedContent.length;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
 
         } else if (decision.action === "browser_ocr_chunk") {
           state.focusedContent = `OCR Text:\n${parsed.ocrText}\n\nDOM Chunks:\n${JSON.stringify(parsed.domChunks, null, 2)}`;
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = state.focusedContent.length;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
           state.currentPageType = "ocr-analyzed";
           console.log(`👁️ OCR Chunking complete: ${parsed.domChunksCount} chunks found.`);
         } else if (decision.action === "browser_interact") {
@@ -1283,6 +2010,11 @@ async function runAgent() {
           const prevUrl = state.currentUrl;
           state.currentUrl = parsed.currentUrl || state.currentUrl;
           state.focusedContent = "";
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = 0;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
           state.overallSummary = "";
           state.currentPageType = "unknown";
           // Allow re-analysis of the page since the DOM may have changed (e.g. modal opened)
@@ -1300,6 +2032,11 @@ async function runAgent() {
           state.focusedContent = `Captured Network Logs (APIs):\n` + logs
             .map((l: any) => `- [${l.method}] ${l.url} (Type: ${l.resourceType}, Status: ${l.status}, Content-Type: ${l.contentType})`)
             .join("\n");
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = state.focusedContent.length;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
           console.log(`📡 Retrieved ${logs.length} network log entries.`);
         }
 
@@ -1328,6 +2065,33 @@ async function runAgent() {
       if (toolSucceeded && decision.advance_subtask && state.plan && state.plan.subTasks.length > 0) {
         const currentSubTask = state.plan.subTasks[state.currentSubTaskIndex];
         if (currentSubTask) {
+          const quality = getNewsQualityStatus(state, goal);
+          const isFinalSubTask = state.currentSubTaskIndex >= state.plan.subTasks.length - 1;
+          const canEnforceNewsThreshold = state.currentSubTaskIndex > 0 && shouldEnforceNewsCollectionThreshold(currentSubTask);
+          if (quality.shortfall && !isFinalSubTask && canEnforceNewsThreshold) {
+            console.warn(`⚠️ Blocking sub-task advance: only ${quality.foundItemCount}/${quality.requestedItemCount} news items collected.`);
+            const recovery = await attemptNewsListingRecovery(client, state, goal);
+            state.history.push({ step, action: "blocked_advance_subtask", result: recovery.summary });
+            console.log(`🔁 ${recovery.summary}`);
+            // After a SUCCESSFUL recovery the threshold may now be satisfied.
+            // If so, advance the sub-task immediately so the next step's
+            // chunked-builder / deep-research final-step shortcuts can fire —
+            // otherwise the executor sits on the same sub-task forever, asks
+            // the LLM to handle a too-large prompt, and dies on JSON parse.
+            const postRecoveryQuality = getNewsQualityStatus(state, goal);
+            if (recovery.recovered && !postRecoveryQuality.shortfall) {
+              const subtaskResult = String(decision.subtask_result ?? "completed (via news listing recovery)");
+              console.log(`✅ Sub-task ${state.currentSubTaskIndex + 1} auto-advanced after recovery: "${currentSubTask.title}" → ${subtaskResult}`);
+              state.completedSubTasks.push(currentSubTask);
+              state.currentSubTaskIndex++;
+              state.subTaskStepCount = 0;
+              state.subTaskFailureCount = 0;
+              if (!state.collectedData.includes(subtaskResult) && subtaskResult !== "completed") {
+                state.collectedData.push(`✅ ${currentSubTask.title}: ${subtaskResult}`);
+              }
+            }
+            continue;
+          }
           const goalForVideoMetrics = state.plan?.sanitizedGoal ?? goal;
           const subTaskText = `${currentSubTask.title} ${currentSubTask.intent} ${currentSubTask.successCriteria}`.toLowerCase();
           const isMetricsSubTask = /likes?|views?|release\s*date|metrics|video/.test(subTaskText);
@@ -1394,6 +2158,150 @@ async function runAgent() {
       await captureDebugScreenshot(client, step, decision.action);
     }
   } finally {
+    // Run post-eval evaluator and self-correction retry (if enabled and score is low)
+    if (doEvaluate && finalAnswer && state.plan) {
+      const durationMs = Date.now() - startTimeMs;
+      try {
+        console.log("\n📊 Post-run evaluation...");
+        const evalReport = evaluateRunHeuristic({
+          answer: finalAnswer,
+          goal: state.plan.sanitizedGoal || goal,
+          expectedItemCount: state.plan.outputSpec.itemCount ?? undefined,
+          currentUrl: state.currentUrl,
+          collectedDataCount: state.collectedData.length,
+        });
+
+        // Print summary
+        console.log(`📊 Run score: ${evalReport.score.toFixed(2)} — ${evalReport.itemCount} items, ${evalReport.junkItems.length} junk, ${evalReport.duplicateUrls.size} duplicates`);
+        if (evalReport.notes.length > 0) {
+          evalReport.notes.forEach((note) => console.log(`   • ${note}`));
+        }
+
+        finalAnswerClean = finalAnswer;
+        let usedRetry = false;
+
+        const expectedCount = state.plan.outputSpec.itemCount ?? undefined;
+        const hasCoverageShortfall = typeof expectedCount === "number"
+          ? evalReport.itemCount < Math.max(1, Math.ceil(expectedCount * 0.8))
+          : false;
+
+        if ((evalReport.score < 0.75 || hasCoverageShortfall || evalReport.junkItems.length > 0) && !state.evaluationRetried) {
+          console.log(`\n🔁 Retrying final answer: score=${evalReport.score.toFixed(2)}, shortfall=${hasCoverageShortfall}, junk=${evalReport.junkItems.length}...`);
+          state.evaluationRetried = true;
+
+          try {
+            const cleanedData = state.collectedData.filter(
+              (line) =>
+                !line.startsWith("Found:") ||
+                !evalReport.junkItems.some((junkItem) => line.includes(junkItem.url || ""))
+            );
+
+            if (cleanedData.length < state.collectedData.length || hasCoverageShortfall || evalReport.score < 0.75) {
+              const isNewsGoalForRetry = !!(state.plan && /news|article|list|summarize|find/i.test(state.plan.sanitizedGoal || goal));
+              const built = await buildChunkedAnswer({
+                goal: state.plan.sanitizedGoal || goal,
+                collectedData: cleanedData,
+                model,
+                ollama,
+                batchSize: 5,
+                includeIntro: false,
+                maxItems: state.plan.outputSpec.itemCount ?? null,
+                format: state.plan.outputSpec.format === "table" ? "table" : "list",
+                requireUrl: isNewsGoalForRetry,
+                onProgress: (msg) => console.log(`   ${msg}`),
+              });
+
+              if (built && built.answer.length > 0) {
+                // Re-evaluate the cleaned answer
+                const cleanEval = evaluateRunHeuristic({
+                  answer: built.answer,
+                  goal: state.plan.sanitizedGoal || goal,
+                  expectedItemCount: state.plan.outputSpec.itemCount ?? undefined,
+                  currentUrl: state.currentUrl,
+                });
+
+                if (cleanEval.score > evalReport.score) {
+                  console.log(`\n✅ Retry successful: score improved from ${evalReport.score.toFixed(2)} → ${cleanEval.score.toFixed(2)}`);
+                  console.log("\n==================================================");
+                  console.log("🎉 Final Answer (Retried)");
+                  console.log("==================================================");
+                  console.log(built.answer);
+                  console.log("==================================================\n");
+                  finalAnswerClean = built.answer;
+                  usedRetry = true;
+                  evalReport.score = cleanEval.score;
+                  evalReport.itemCount = cleanEval.itemCount;
+                  evalReport.junkItems = cleanEval.junkItems;
+                } else {
+                  console.log(`⚠️ Retry did not improve score (${cleanEval.score.toFixed(2)}), keeping original`);
+                }
+              }
+            }
+          } catch (retryErr: any) {
+            console.warn(`⚠️ Self-correction retry failed: ${retryErr.message}`);
+          }
+        }
+
+        // Log the run if enabled
+        const domain = state.currentUrl.split("://")[1]?.split("/")[0] ?? "unknown";
+        const runEntry: RunLogEntry = {
+          timestamp: new Date().toISOString(),
+          goal,
+          sanitizedGoal: state.plan.sanitizedGoal,
+          domain,
+          strategy: state.plan.strategy,
+          itemCount: evalReport.itemCount,
+          expectedCount: evalReport.expectedCount,
+          junkCount: evalReport.junkItems.length,
+          heuristicScore: evalReport.score,
+          finalScore: evalReport.score,
+          durationMs,
+          evaluatorVersion: "heuristic",
+          hadRetry: usedRetry,
+          retryCount: usedRetry ? 1 : 0,
+        };
+
+        if (llmEvaluate) {
+          // Optionally run LLM-judge on borderline scores
+          try {
+            // LLM judge skipped for now in this release to keep Q4 RAM headroom
+            // Can enable with: if (evalReport.score >= 0.4 && evalReport.score < 0.8)
+          } catch {
+            // Silently ignore LLM-judge errors
+          }
+        }
+
+        const learningGoal = state.plan.sanitizedGoal || goal;
+        if (isNewsCollectionGoal(learningGoal) && evalReport.score >= 0.75 && !hasCoverageShortfall) {
+          const parsedItems = parseNumberedItemsWithUrl(finalAnswerClean || finalAnswer);
+          const junkUrls = evalReport.junkItems
+            .map((item) => item.url)
+            .filter((url): url is string => !!url);
+          const junkUrlSet = new Set(junkUrls.map((url) => normalizeUrlForDistinctness(url)));
+          const successfulUrls = parsedItems
+            .map((item) => item.url)
+            .filter((url): url is string => !!url)
+            .filter((url) => !junkUrlSet.has(normalizeUrlForDistinctness(url)));
+
+          if (successfulUrls.length > 0 || junkUrls.length > 0) {
+            const learned = skillManager.recordRunUrlOutcomes(domain, {
+              successfulUrls,
+              junkUrls,
+            });
+            if (learned.articlePatternsAdded > 0 || learned.junkPatternsAdded > 0) {
+              console.log(
+                `🧠 Learned URL patterns for ${domain}: +${learned.articlePatternsAdded} article, +${learned.junkPatternsAdded} junk patterns.`,
+              );
+            }
+          }
+        }
+
+        appendRunLog(runEntry);
+      } catch (evalErr: any) {
+        console.warn(`⚠️ Post-run evaluation failed: ${evalErr.message}`);
+      }
+    }
+
     await client.close();
     console.log("\n🔒 Agent session closed.");
   }

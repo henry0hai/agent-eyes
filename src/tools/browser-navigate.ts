@@ -1,5 +1,5 @@
-import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
 import type { SessionManager } from "../browser/session-manager.js";
 
 const navigateInputSchema = z.object({
@@ -9,7 +9,7 @@ const navigateInputSchema = z.object({
   waitFor: z
     .enum(["networkidle", "load", "domcontentloaded"])
     .optional()
-    .default("networkidle"),
+    .default("domcontentloaded"),
   timeoutMs: z.number().int().positive().max(120000).optional(),
   domainSecurityMode: z.enum(["allowlist", "denylist", "off"]).optional(),
   domainAllowlist: z.array(z.string()).optional(),

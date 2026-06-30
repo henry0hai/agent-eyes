@@ -41,6 +41,11 @@ export interface ChunkedAnswerInput {
   maxItems?: number | null;
   /** Output format. "list" (default) = numbered markdown list. "table" = markdown table. */
   format?: "list" | "table";
+  /**
+   * If true, drop items without a URL before rendering. Useful for news/article
+   * goals where every item must be citable. Default false (preserve all items).
+   */
+  requireUrl?: boolean;
   /** Optional progress hook. */
   onProgress?: (msg: string) => void;
 }
@@ -52,6 +57,15 @@ export interface ParsedItem {
   headline: string;
   snippet: string;
   url: string;
+}
+
+function truncateAtWordBoundary(text: string, maxChars: number): string {
+  const normalized = text.trim();
+  if (normalized.length <= maxChars) return normalized;
+  const slice = normalized.slice(0, maxChars + 1);
+  const match = slice.match(/^(.*)\s+\S*$/);
+  const safeCut = match && match[1].length > Math.floor(maxChars * 0.6) ? match[1] : normalized.slice(0, maxChars);
+  return `${safeCut.trimEnd()}...`;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,13 +119,14 @@ export function extractFoundItems(collectedData: string[]): ParsedItem[] {
 // Per-chunk LLM call
 // ---------------------------------------------------------------------------
 
-const CHUNK_SYSTEM = `You are a precise content formatter. You write short, accurate markdown for a numbered list of items. Output ONLY the formatted list entries — no preamble, no closing remarks, no markdown fences.`;
+const CHUNK_SYSTEM = `You are a precise content formatter. You write short, accurate markdown for a numbered list of items. Output ONLY the formatted list entries — no preamble, no closing remarks, no markdown fences. Every entry MUST be exactly 3 lines: \`N. **Headline**\`, then an indented one-sentence description, then \`   Source: <URL>\`.`;
 
 function buildChunkPrompt(opts: {
   goal: string;
   items: ParsedItem[];
   startNumber: number;
   totalItems: number;
+  styleAnchor?: string;
 }): string {
   const itemBlock = opts.items
     .map(
@@ -123,10 +138,18 @@ function buildChunkPrompt(opts: {
     )
     .join("\n\n");
 
+  // A style anchor is the last well-formed entry from the PREVIOUS chunk.
+  // Passing it forward keeps wording / sentence length / source label
+  // consistent across the whole answer so the assembled output reads like
+  // one document, not N independent micro-replies.
+  const anchorBlock = opts.styleAnchor
+    ? `\nReference for style (this is the previous entry — match its exact 3-line shape, sentence length, and label "Source:"):\n${opts.styleAnchor}\n`
+    : "";
+
   return `User goal: "${opts.goal}"
 
 You are formatting items ${opts.startNumber}-${opts.startNumber + opts.items.length - 1} of ${opts.totalItems} total.
-
+${anchorBlock}
 For each item below, produce a markdown entry in this EXACT shape (preserve numbering):
 
 ${opts.startNumber}. **<Headline translated/adapted to match the user goal's language if needed>**
@@ -137,7 +160,7 @@ Items to format:
 
 ${itemBlock}
 
-Output ONLY the ${opts.items.length} markdown entries, separated by blank lines. No intro, no outro, no fences.`;
+Output ONLY the ${opts.items.length} markdown entries, numbered ${opts.startNumber}-${opts.startNumber + opts.items.length - 1}, separated by blank lines. No intro, no outro, no fences.`;
 }
 
 async function formatChunk(
@@ -149,32 +172,142 @@ async function formatChunk(
     model: string;
     ollama: OllamaClient;
     perChunkNumPredict: number;
+    styleAnchor?: string;
   },
-): Promise<{ text: string; usedFallback: boolean }> {
+): Promise<{ text: string; usedFallback: boolean; lastEntry: string | null }> {
   const prompt = buildChunkPrompt({
     goal: opts.goal,
     items: opts.items,
     startNumber: opts.startNumber,
     totalItems: opts.totalItems,
+    styleAnchor: opts.styleAnchor,
   });
 
+  let raw = "";
   try {
-    const raw = await opts.ollama.generate({
+    raw = await opts.ollama.generate({
       model: opts.model,
       system: CHUNK_SYSTEM,
       prompt,
       temperature: 0.2,
       options: { num_predict: opts.perChunkNumPredict },
     });
-
-    const cleaned = stripFences(raw).trim();
-    if (cleaned.length > 0 && cleaned.includes(`${opts.startNumber}.`)) {
-      return { text: cleaned, usedFallback: false };
-    }
-    return { text: fallbackFormatChunk(opts.items, opts.startNumber), usedFallback: true };
   } catch {
-    return { text: fallbackFormatChunk(opts.items, opts.startNumber), usedFallback: true };
+    const fb = fallbackFormatChunk(opts.items, opts.startNumber);
+    return { text: fb, usedFallback: true, lastEntry: extractLastEntry(fb) };
   }
+
+  const cleaned = stripFences(raw).trim();
+  const { text, usedFallback } = reconcileRenderedChunk({
+    rawLlmOutput: cleaned,
+    items: opts.items,
+    startNumber: opts.startNumber,
+  });
+  return { text, usedFallback, lastEntry: extractLastEntry(text) };
+}
+
+/**
+ * Parse a rendered chunk back into a map of { itemNumber → entry text }.
+ *
+ * An entry starts at a line matching `^N. ` (where N is a positive int) and
+ * runs until the next such marker (or end of text). Blank lines INSIDE an
+ * entry are preserved; surrounding whitespace is trimmed off each entry.
+ *
+ * This is what makes consistency-across-chunks possible: instead of treating
+ * the LLM output as opaque text and hoping it complied with the format, we
+ * deterministically pull out each numbered entry and verify it.
+ */
+export function parseRenderedEntries(text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!text) return out;
+  const lines = text.split("\n");
+  let currentNum: number | null = null;
+  let buffer: string[] = [];
+  const flush = () => {
+    if (currentNum !== null) {
+      const entry = buffer.join("\n").replace(/\s+$/g, "").trimEnd();
+      if (entry.length > 0 && !out.has(currentNum)) {
+        out.set(currentNum, entry);
+      }
+    }
+  };
+  for (const line of lines) {
+    const m = line.match(/^\s*(\d+)\.\s+/);
+    if (m) {
+      flush();
+      currentNum = Number(m[1]);
+      buffer = [line.replace(/^\s+/, "")];
+    } else if (currentNum !== null) {
+      buffer.push(line);
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Take a (possibly drifted) LLM chunk output and the source items, and emit
+ * a clean rendered chunk where:
+ *   - every expected item number is present exactly once
+ *   - entries appear in the original order (startNumber..startNumber+N-1)
+ *   - any missing / malformed entries are deterministically filled in
+ *
+ * If we had to fill ≥ 1 entry, returns `usedFallback: true` so callers can
+ * track partial-fallback rates without blowing the whole chunk away.
+ */
+export function reconcileRenderedChunk(opts: {
+  rawLlmOutput: string;
+  items: ParsedItem[];
+  startNumber: number;
+}): { text: string; usedFallback: boolean } {
+  const parsed = parseRenderedEntries(opts.rawLlmOutput);
+  const finalEntries: string[] = [];
+  let filledCount = 0;
+
+  for (let i = 0; i < opts.items.length; i++) {
+    const wantNum = opts.startNumber + i;
+    const item = opts.items[i];
+    const llmEntry = parsed.get(wantNum);
+    if (llmEntry && entryLooksValid(llmEntry, item)) {
+      // Normalize leading number whitespace just in case (already trimmed by parse).
+      finalEntries.push(llmEntry);
+    } else {
+      finalEntries.push(renderSingleFallback(item, wantNum));
+      filledCount += 1;
+    }
+  }
+
+  return {
+    text: finalEntries.join("\n\n"),
+    usedFallback: filledCount > 0,
+  };
+}
+
+function entryLooksValid(entry: string, item: ParsedItem): boolean {
+  // A valid entry must contain a Source: line that matches the item's URL
+  // when the item has a URL (so the LLM can't silently swap URLs across
+  // entries). When the item has no URL, just require any Source: line.
+  if (!/^\s*Source:/m.test(entry)) return false;
+  if (item.url) {
+    return entry.includes(item.url);
+  }
+  return true;
+}
+
+function renderSingleFallback(item: ParsedItem, number: number): string {
+  const headline = item.headline || "(no title)";
+  const snippet = item.snippet
+    ? truncateAtWordBoundary(item.snippet, 220)
+    : "(no description available)";
+  const source = item.url || "(no URL)";
+  return `${number}. **${headline}**\n   ${snippet}\n   Source: ${source}`;
+}
+
+function extractLastEntry(rendered: string): string | null {
+  const parsed = parseRenderedEntries(rendered);
+  if (parsed.size === 0) return null;
+  const maxKey = Math.max(...parsed.keys());
+  return parsed.get(maxKey) ?? null;
 }
 
 function stripFences(s: string): string {
@@ -190,7 +323,7 @@ function fallbackFormatChunk(items: ParsedItem[], startNumber: number): string {
   return items
     .map(
       (it, i) =>
-        `${startNumber + i}. **${it.headline}**\n   ${it.snippet || "(no description available)"}\n   Source: ${it.url || "(no URL)"}`,
+        `${startNumber + i}. **${it.headline}**\n   ${it.snippet ? truncateAtWordBoundary(it.snippet, 200) : "(no description available)"}\n   Source: ${it.url || "(no URL)"}`,
     )
     .join("\n\n");
 }
@@ -265,10 +398,42 @@ export async function buildChunkedAnswer(
     perChunkNumPredict = 2048,
     maxItems = null,
     format = "list",
+    requireUrl = false,
     onProgress,
   } = input;
 
   let items = extractFoundItems(collectedData);
+  // Defensive filter: drop items without URLs when caller requires them
+  // (e.g. news/article goals). This catches stragglers that slipped through
+  // upstream filtering.
+  if (requireUrl) {
+    const beforeCount = items.length;
+    items = items.filter((it) => it.url && it.url.length > 0);
+    if (items.length < beforeCount) {
+      onProgress?.(`🧹 Dropped ${beforeCount - items.length} URL-less items (requireUrl)`);
+    }
+  }
+  // URL-based dedup: items collected across multiple pages (or via news-listing
+  // recovery) sometimes include the same article URL twice — e.g. once from
+  // the main listing and once from a recovery listing. The post-run evaluator
+  // flags these as "duplicates" and dings the score; instead, drop duplicates
+  // here BEFORE the maxItems slice so the next unique item gets pulled in as
+  // a replacement. URL comparison is case-insensitive. Items without a URL
+  // are preserved (no dedup signal available).
+  {
+    const seen = new Set<string>();
+    const beforeCount = items.length;
+    items = items.filter((it) => {
+      const key = it.url ? it.url.toLowerCase() : "";
+      if (!key) return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (items.length < beforeCount) {
+      onProgress?.(`🧹 Dropped ${beforeCount - items.length} duplicate-URL items`);
+    }
+  }
   if (items.length < 2) return null;
   if (typeof maxItems === "number" && maxItems > 0 && items.length > maxItems) {
     items = items.slice(0, maxItems);
@@ -309,11 +474,16 @@ export async function buildChunkedAnswer(
     if (intro) parts.push(intro);
   }
 
-  // 2. Format each batch (one LLM call per batch)
+  // 2. Format each batch (one LLM call per batch). Each batch passes the
+  //    last well-formed entry from the previous batch's output as a "style
+  //    anchor" so wording, snippet length and Source-label stay consistent
+  //    across chunks — that's what makes the concatenated answer read like
+  //    one document rather than N independent micro-answers.
+  let styleAnchor: string | undefined = undefined;
   for (let i = 0; i < items.length; i += batchSize) {
     const batch = items.slice(i, i + batchSize);
     onProgress?.(`  → formatting items ${i + 1}-${i + batch.length} of ${items.length}`);
-    const { text, usedFallback } = await formatChunk({
+    const { text, usedFallback, lastEntry } = await formatChunk({
       goal,
       items: batch,
       startNumber: i + 1,
@@ -321,10 +491,12 @@ export async function buildChunkedAnswer(
       model,
       ollama,
       perChunkNumPredict,
+      styleAnchor,
     });
     llmCallCount += 1;
     if (usedFallback) hadFallbacks = true;
     parts.push(text);
+    if (lastEntry) styleAnchor = lastEntry;
   }
 
   // 3. Concatenate (pure string ops — no context-window limit applies here)
