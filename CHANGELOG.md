@@ -5,12 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Refactor Notes
+
+- Renamed the runnable scripts folder to `agents/`.
+- Moved the reusable MCP client into `src/ai/mcp-client.ts` and extracted shared JSON parsing and loop-signature helpers into `src/utils/json-parse.ts` and `src/ai/agent-loop-utils.ts`.
+- Decomposed the flagship `agents/general-agent-client.ts` script from ~2,970 to ~1,130 lines (−62%) by moving cohesive helpers into dedicated modules under `src/ai/`:
+  - `agent-system-prompt.ts` — the SYSTEM_PROMPT template.
+  - `agent-mcp-call.ts` — the shared `callTool` MCP wrapper.
+  - `agent-evidence.ts` — evidence and goal-signal helpers (`stripDiacritics`, `containsTargetCinema`, `verifySubTaskEvidence`, `getShowtimeGoalStatus`, `isVideoMetricsGoal`, remembered-selector lookups, etc.).
+  - `agent-prompt-builder.ts` — keyword scoring and prompt construction (`extractGoalKeywords`, `scoreInteractiveElement`, `buildFocusedContentForPrompt`, `buildPrompt`).
+  - `agent-recovery.ts` — SERP escape, widget/cinema-text click, stuck-LLM synthesis, and news-listing retry strategies.
+  - `agent-final-step.ts` — chunked-answer + deep-research shortcuts for the terminal sub-task (`tryBuildFinalStepShortcut`).
+  - `agent-tool-result-handlers.ts` — the per-tool `parsed → state` switch that updates focused content, page type, collected facts, and interactive-widget selectors after every MCP call (`applyToolResult`, `formatResult`).
+  - `agent-post-eval.ts` — post-run heuristic evaluation, self-correction retry, run-log write, and skill URL-pattern learning (`runPostRunEvaluation`).
+  - The main script now focuses on setup, the primary `runAgent()` step loop with its guard rails, and glue between the extracted modules; behaviour is unchanged.
+
+### Documentation
+
+- Updated the public docs and test references to use the `agents/` folder path.
+
 ## [1.1.3] - 2026-06-30
 
 ### Added
 
 - **News Collection Quality Gates (General Agent Loop)**
-  - Added threshold-based guards in `examples/general-agent-client.ts` to block premature `complete` and `advance_subtask` when collection goals do not meet minimum coverage (80% of requested item count).
+  - Added threshold-based guards in `agents/general-agent-client.ts` to block premature `complete` and `advance_subtask` when collection goals do not meet minimum coverage (80% of requested item count).
   - Added deterministic shortfall recovery path: infinite-scroll re-analysis first, then fallback listing-page navigation.
 
 - **Prompt Smart-Chunking for Focused Content**
@@ -27,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **MCP Timeout Crash in Recovery Flow**
-  - Hardened `examples/general-agent-client.ts` shared MCP tool wrapper to catch `client.callTool()` exceptions and return recoverable `Error: ...` results, preventing full-session aborts on single `-32001` timeout events during shortfall recovery.
+  - Hardened `agents/general-agent-client.ts` shared MCP tool wrapper to catch `client.callTool()` exceptions and return recoverable `Error: ...` results, preventing full-session aborts on single `-32001` timeout events during shortfall recovery.
 
 ### Documentation
 
@@ -72,7 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Updated `.env.example`, `.env`, `README.md`, `DEVELOPMENT.md`, `ARCHITECTURE.md`, `TROUBLESHOOTING.md`, and `examples/README.md` with the new Ollama runtime settings and operational guidance.
+- Updated `.env.example`, `.env`, `README.md`, `DEVELOPMENT.md`, `ARCHITECTURE.md`, `TROUBLESHOOTING.md`, and `agents/README.md` with the new Ollama runtime settings and operational guidance.
 
 ## [1.1.1] - 2026-06-28
 

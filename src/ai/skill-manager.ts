@@ -75,6 +75,8 @@ export interface DomainSkill {
   junkUrlPatterns?: string[];
   /** Domain-level article URL patterns (learned from successful runs) */
   articleUrlPatterns?: string[];
+  /** Domain-level hard-reject URL patterns for news collection */
+  hardRejectNewsUrlPatterns?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +85,7 @@ export interface DomainSkill {
 
 export class SkillManager {
   private skillsDir: string;
+  private readonly globalSkillDomain = "_global";
 
   constructor(skillsDir?: string) {
     const repoRoot = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -95,6 +98,72 @@ export class SkillManager {
   private skillPath(domain: string): string {
     const safeName = domain.replace(/[^a-z0-9.-]/gi, "_");
     return path.join(this.skillsDir, `${safeName}.json`);
+  }
+
+  private mergeUnique(values: Array<string[] | undefined>): string[] {
+    return Array.from(new Set(values.flatMap((arr) => arr ?? []).filter(Boolean)));
+  }
+
+  private loadGlobalSkill(): DomainSkill | null {
+    const filePath = this.skillPath(this.globalSkillDomain);
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      const raw = fs.readFileSync(filePath, "utf-8");
+      return this.normalizeSkill(JSON.parse(raw) as DomainSkill);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Merge global skill config (agent-skills/_global.json) into a domain skill.
+   * If no domain skill exists but global config exists, returns a lightweight
+   * synthetic skill object so runtime filters can still use global patterns.
+   */
+  withGlobalConfig(domain: string, skill: DomainSkill | null): DomainSkill | null {
+    const globalSkill = this.loadGlobalSkill();
+    if (!globalSkill) return skill;
+
+    const mergedHardReject = this.mergeUnique([
+      globalSkill.hardRejectNewsUrlPatterns,
+      skill?.hardRejectNewsUrlPatterns,
+    ]);
+    const mergedJunk = this.mergeUnique([
+      globalSkill.junkUrlPatterns,
+      skill?.junkUrlPatterns,
+    ]);
+    const mergedArticle = this.mergeUnique([
+      globalSkill.articleUrlPatterns,
+      skill?.articleUrlPatterns,
+    ]);
+
+    if (skill) {
+      return {
+        ...skill,
+        hardRejectNewsUrlPatterns: mergedHardReject,
+        junkUrlPatterns: mergedJunk,
+        articleUrlPatterns: mergedArticle,
+      };
+    }
+
+    if (mergedHardReject.length === 0 && mergedJunk.length === 0 && mergedArticle.length === 0) {
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    return {
+      domain,
+      patterns: [],
+      learnedAt: now,
+      updatedAt: now,
+      version: 1,
+      successCount: 0,
+      failureCount: 0,
+      hardRejectNewsUrlPatterns: mergedHardReject,
+      junkUrlPatterns: mergedJunk,
+      articleUrlPatterns: mergedArticle,
+      notes: "Synthetic runtime skill from global defaults",
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -553,6 +622,7 @@ export class SkillManager {
       notes: skill.notes,
       junkUrlPatterns: skill.junkUrlPatterns ?? [],
       articleUrlPatterns: skill.articleUrlPatterns ?? [],
+      hardRejectNewsUrlPatterns: skill.hardRejectNewsUrlPatterns ?? [],
     };
   }
 }

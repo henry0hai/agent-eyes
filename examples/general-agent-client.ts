@@ -12,13 +12,12 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { jsonrepair } from "jsonrepair";
 import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeNormalizedSignature, filterUsefulItems } from "../src/ai/agent-loop-utils.js";
 import { buildChunkedAnswer, extractFoundItems } from "../src/ai/chunked-answer-builder.js";
 import { runDeepResearch } from "../src/ai/deep-research.js";
-import { validateToolArgs } from "../src/ai/tool-arg-validator.js";
 import {
   detectRequiresInteraction,
   planGoal,
@@ -26,7 +25,6 @@ import {
   type SubTask,
 } from "../src/ai/goal-planner.js";
 import {
-  filterUsefulItems as filterNewsItems,
   getFallbackNewsListingUrls as getFallbackListingUrls,
   getNewsCollectionStatus,
   getRequiredItemThreshold as getRequiredNewsItemThreshold,
@@ -42,7 +40,9 @@ import {
 } from "../src/ai/run-evaluator.js";
 import { appendRunLog, type RunLogEntry } from "../src/ai/run-log.js";
 import { SkillManager } from "../src/ai/skill-manager.js";
+import { validateToolArgs } from "../src/ai/tool-arg-validator.js";
 import { config } from "../src/config.js";
+import { cleanAndParseJson } from "../src/utils/json-parse.js";
 
 // Read from .env
 import * as dotenv from "dotenv";
@@ -183,69 +183,6 @@ MEMORY RULES:
 - Storing facts in memory allows you to keep the overall prompt clean: once you remember a fact, you no longer need the raw HTML or JSON payload in the context window.
 - When you have enough facts stored in memory to fulfill the goal, call complete and use them to construct your answer.
 - REAL ANSWER ONLY: When you call complete, the "answer" field MUST be the actual final text you would show to the user — never a placeholder like "will be generated here", "will be summarized", "to be filled", etc. Write the actual content. If you write a placeholder, the complete will be rejected and you will be asked to try again.`;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function escapeUnescapedQuotesInStringValues(jsonStr: string): string {
-  const regex = /:\s*"([\s\S]*?)"\s*(?=,\s*"[a-zA-Z0-9_-]+"\s*:|\s*\}\s*,\s*"|\s*\}\s*\}|\s*\}$)/g;
-  return jsonStr.replace(regex, (match, content) => {
-    // Escape any double quotes in content that are not already escaped
-    const escapedContent = content.replace(/(?<!\\)"/g, '\\"');
-    return ': "' + escapedContent + '"';
-  });
-}
-
-function cleanAndParseJson(raw: string): any {
-  let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-  cleaned = cleaned
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```\s*$/, "")
-    .trim();
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    throw new Error(`No JSON found in raw text`);
-  }
-
-  let jsonSubStr = cleaned.slice(firstBrace, lastBrace + 1);
-
-  // Apply regex-based unescaped quote escaper first
-  jsonSubStr = escapeUnescapedQuotesInStringValues(jsonSubStr);
-
-  // 1. Try standard JSON parse
-  try {
-    return JSON.parse(jsonSubStr);
-  } catch (e1) {
-    // 2. Try parsing with jsonrepair (fixes trailing commas, truncated brackets, single quotes)
-    try {
-      const repaired = jsonrepair(jsonSubStr);
-      return JSON.parse(repaired);
-    } catch (e2) {
-      // 3. Fallback to escaping raw control characters
-      try {
-        let escaped = jsonSubStr.replace(/"(?:\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"/g, (match) => {
-          return match.replace(/[\x00-\x1f]/g, (ch) => {
-            switch (ch) {
-              case "\b": return "\\b";
-              case "\t": return "\\t";
-              case "\n": return "\\n";
-              case "\f": return "\\f";
-              case "\r": return "\\r";
-              default:
-                return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
-            }
-          });
-        });
-        const repairedEscaped = jsonrepair(escaped);
-        return JSON.parse(repairedEscaped);
-      } catch (e3: any) {
-        throw new Error(`JSON repair failed. Raw error: ${e3.message}`);
-      }
-    }
-  }
-}
 
 async function callTool(
   client: Client,
@@ -700,46 +637,6 @@ function verifySubTaskEvidence(
   }
 
   return { ok: true };
-}
-
-export function filterUsefulItems(
-  items: Array<{ headline?: string; text?: string; url?: string; urlConfidence?: "high" | "low" | "missing" }>,
-  currentUrl: string,
-  junkUrlPatterns?: string[],
-  articleUrlPatterns?: string[],
-  isNewsGoal?: boolean,
-): Array<{ headline?: string; text?: string; url?: string; urlConfidence?: "high" | "low" | "missing" }> {
-  return filterNewsItems(items, currentUrl, junkUrlPatterns, articleUrlPatterns, isNewsGoal);
-}
-
-/**
- * Compute a normalized signature for loop-detection.
- *
- * For tools whose response depends only on page state (not on optional
- * cosmetic args), the signature is reduced to the action name so the LLM
- * cannot bypass the loop guard by toggling a value like {"limit":50} vs
- * {} (observed in real traces). For other tools, the signature includes
- * a stable JSON.stringify of the args with keys sorted.
- */
-const PAGE_STATE_ONLY_TOOLS = new Set([
-  "browser_get_network_logs",
-  "browser_get_content",
-  "browser_ocr_chunk",
-  "browser_screenshot",
-]);
-
-function stableStringify(obj: unknown): string {
-  if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map(stableStringify).join(",")}]`;
-  const keys = Object.keys(obj as Record<string, unknown>).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify((obj as Record<string, unknown>)[k])}`).join(",")}}`;
-}
-
-export function computeNormalizedSignature(decision: { action: string; arguments?: Record<string, unknown> }): string {
-  if (PAGE_STATE_ONLY_TOOLS.has(decision.action)) {
-    return decision.action;
-  }
-  return `${decision.action}:${stableStringify(decision.arguments ?? {})}`;
 }
 
 async function captureDebugScreenshot(client: Client, step: number, action: string): Promise<void> {
@@ -1251,14 +1148,14 @@ async function tryStuckLLMRecovery(
   if (onlyAnalyzedSerp) {
     console.warn(
       `⚠️ Emergency synth skipped: current page is a SERP and no article ` +
-        `pages have been analyzed yet. Falling back to LLM guidance so the ` +
-        `next turn can browser_navigate to a result URL.`,
+      `pages have been analyzed yet. Falling back to LLM guidance so the ` +
+      `next turn can browser_navigate to a result URL.`,
     );
     return null;
   }
   console.warn(
     `⚠️ LLM appears stuck. Attempting emergency synthesis from current state ` +
-      `(summary=${hasSummary}, focusedChars=${state.focusedContent.length}, foundItems=${foundItems.length}).`,
+    `(summary=${hasSummary}, focusedChars=${state.focusedContent.length}, foundItems=${foundItems.length}).`,
   );
   try {
     const built = await runDeepResearch({
@@ -1274,11 +1171,11 @@ async function tryStuckLLMRecovery(
       skipUrls: state.analyzedUrls,
       goalKeywords: state.plan?.entities
         ? [
-            ...state.plan.entities.movies,
-            ...state.plan.entities.cinemas,
-            ...state.plan.entities.cities,
-            ...state.plan.entities.otherTargets,
-          ]
+          ...state.plan.entities.movies,
+          ...state.plan.entities.cinemas,
+          ...state.plan.entities.cities,
+          ...state.plan.entities.otherTargets,
+        ]
         : [],
       currentPagePayload: {
         pageType: state.currentPageType || undefined,
@@ -1771,11 +1668,11 @@ async function runAgent() {
           const planEntities = state.plan?.entities;
           const goalKeywords: string[] = planEntities
             ? [
-                ...planEntities.movies,
-                ...planEntities.cinemas,
-                ...planEntities.cities,
-                ...planEntities.otherTargets,
-              ]
+              ...planEntities.movies,
+              ...planEntities.cinemas,
+              ...planEntities.cities,
+              ...planEntities.otherTargets,
+            ]
             : [];
           const built = await runDeepResearch({
             goal: state.plan?.sanitizedGoal ?? goal,
@@ -1795,20 +1692,20 @@ async function runAgent() {
             // listings and answers from the WRONG page.
             currentPagePayload: state.overallSummary || state.focusedContent
               ? {
-                  pageType: state.currentPageType || undefined,
-                  overallSummary: state.overallSummary || undefined,
-                  focusedContent: state.focusedContent || undefined,
-                  // Use the same `Found:` items the executor already parsed
-                  // for this page — they carry headlines + URLs the synth
-                  // LLM can cite verbatim.
-                  items: extractFoundItems(state.collectedData)
-                    .slice(0, 8)
-                    .map((it) => ({
-                      headline: it.headline,
-                      text: it.snippet,
-                      url: it.url,
-                    })),
-                }
+                pageType: state.currentPageType || undefined,
+                overallSummary: state.overallSummary || undefined,
+                focusedContent: state.focusedContent || undefined,
+                // Use the same `Found:` items the executor already parsed
+                // for this page — they carry headlines + URLs the synth
+                // LLM can cite verbatim.
+                items: extractFoundItems(state.collectedData)
+                  .slice(0, 8)
+                  .map((it) => ({
+                    headline: it.headline,
+                    text: it.snippet,
+                    url: it.url,
+                  })),
+              }
               : undefined,
             onProgress: (msg) => console.log(msg),
           });
@@ -1880,7 +1777,7 @@ async function runAgent() {
             }
             console.warn(
               "⚠️ JSON parse failed and emergency synth was skipped/unsuitable. " +
-                "Falling back to forced page analysis instead of terminating run.",
+              "Falling back to forced page analysis instead of terminating run.",
             );
             decision = {
               reasoning: "JSON output failed repeatedly; forcing a fresh page analysis to recover.",

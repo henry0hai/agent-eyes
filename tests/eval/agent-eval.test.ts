@@ -16,11 +16,11 @@
  *   RUN_EVAL_TESTS=true RUN_EVAL_CASES=3.1,3.2 npx vitest run tests/eval/agent-eval.test.ts
  */
 
-import { describe, it, expect, beforeAll } from "vitest";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const execFileAsync = promisify(execFile);
 
@@ -75,7 +75,7 @@ async function runAgent(goal: string, opts: RunAgentOptions = {}): Promise<EvalR
   try {
     const { stdout: out, stderr: err } = await execFileAsync(
       "npx",
-      ["tsx", "examples/general-agent-client.ts", goal],
+      ["tsx", "agents/general-agent-client.ts", goal],
       {
         cwd: repoRoot,
         timeout: timeoutMs,

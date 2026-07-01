@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { runAiOrchestrateMcpClient } from "../src/examples/ai-orchestrate-mcp-client.js";
+import { runAiOrchestrateMcpClient } from "../src/ai/mcp-client.js";
 
 function buildGoal(query: string): string {
   return `

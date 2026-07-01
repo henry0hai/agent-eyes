@@ -6,11 +6,11 @@
  * hasn't appeared in the page/URL yet.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 
 /**
- * Mock verifySubTaskEvidence to test locally without importing from examples/
- * (The real function is in examples/general-agent-client.ts)
+ * Mock verifySubTaskEvidence to test locally without importing from agents/
+ * (The real function is in agents/general-agent-client.ts)
  */
 function verifySubTaskEvidence(
   subTask: { title: string; intent: string; successCriteria: string; stepBudget?: number },
@@ -65,7 +65,7 @@ function verifySubTaskEvidence(
 
   // Check if at least 2 tokens appear in evidence blob
   const evidenceBlob = `${state.focusedContent} ${state.collectedData} ${state.currentUrl}`.toLowerCase();
-  
+
   // Deduplicate tokens and check presence
   const uniqueTokens = Array.from(new Set(requiredTokens));
   const matchingTokens = uniqueTokens.filter((token) => {

@@ -228,7 +228,7 @@ NODE_OPTIONS='--max-old-space-size=2048' npm test
 
 **Current Behavior**:
 
-- `examples/general-agent-client.ts` shared tool wrapper catches MCP call exceptions and returns `Error: ...` strings.
+- `agents/general-agent-client.ts` shared tool wrapper catches MCP call exceptions and returns `Error: ...` strings.
 - Recovery logic can continue/fallback instead of crashing the whole run on one timeout.
 
 **Mitigations**:

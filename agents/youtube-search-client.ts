@@ -11,7 +11,7 @@
  * 5. Export as JSON
  * 
  * Usage:
- *   node examples/youtube-search-client.js
+ *   node agents/youtube-search-client.js
  * 
  * Requirements:
  *   - Agent Eye MCP server running: npm run dev

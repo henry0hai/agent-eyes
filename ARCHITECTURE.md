@@ -4,7 +4,7 @@ Agent Eyes is an MCP server that combines Playwright browser automation with LLM
 
 ## System Diagram
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
 │                    MCP Client                               │
 │            (Your AI Agent / Application)                    │

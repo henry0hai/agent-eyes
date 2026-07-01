@@ -5,11 +5,11 @@
  * prevent rendering junk items and auto-click interactive widgets.
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 /**
  * Mock itemsLookRelevant to test locally
- * (Real function is in examples/general-agent-client.ts)
+ * (Real function is in agents/general-agent-client.ts)
  */
 function itemsLookRelevant(
   items: Array<{ headline?: string; text?: string; url?: string }>,

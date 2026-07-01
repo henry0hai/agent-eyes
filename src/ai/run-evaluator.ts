@@ -132,6 +132,15 @@ export function isLikelyArticleUrl(url: string, domain?: string, articleUrlPatte
     if (/^(podcast|newsletter|video|photos?|gallery|stream)\./i.test(hostname)) {
       return false;
     }
+    if (/\/(podcast|newsletter|video|videos|photo|photos|gallery|tag|tags|topic|topics|chu-de|chude)(\/|$)/i.test(path)) {
+      return false;
+    }
+    if (/\/vne-go(\/|$)/i.test(path)) {
+      return false;
+    }
+    if (/^\/(tin-moi-nhat(?:\.html?)?|latest|news|thoi-su)\/?$/i.test(path)) {
+      return false;
+    }
 
     // Accept URLs with numeric ID suffix
     if (/\d{5,}\.html?$/i.test(path)) return true;

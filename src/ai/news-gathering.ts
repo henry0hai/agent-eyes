@@ -48,12 +48,68 @@ export function truncateAtWordBoundary(text: string, maxChars: number): string {
   return `${safeCut.trimEnd()}...`;
 }
 
+/**
+ * Strong URL gate for news/article requests.
+ * These are known non-article hubs (podcast/video/tag/section roots) that
+ * should never be counted as collected news items.
+ */
+export function isHardRejectedNewsUrl(url: string): boolean {
+  return isHardRejectedNewsUrlByPatterns(url, []);
+}
+
+function isHardRejectedNewsUrlByPatterns(
+  url: string,
+  hardRejectNewsUrlPatterns: string[] = [],
+): boolean {
+  const customPatterns = hardRejectNewsUrlPatterns
+    .map((pattern) => {
+      try {
+        return new RegExp(pattern, "i");
+      } catch {
+        return null;
+      }
+    })
+    .filter((re): re is RegExp => re !== null);
+
+  try {
+    const parsed = new URL(url);
+    const hostAndPath = `${parsed.hostname}${parsed.pathname}`;
+    return customPatterns.some((re) => re.test(url) || re.test(hostAndPath) || re.test(parsed.pathname));
+  } catch {
+    return customPatterns.some((re) => re.test(url));
+  }
+}
+
+/**
+ * Collect URLs that should be hard-rejected for news goals. The caller can
+ * feed these into domain skill learning (`junkUrlPatterns`) so future runs
+ * block them immediately without relying on static rules only.
+ */
+export function collectHardRejectedNewsUrls(
+  items: GatherableItem[],
+  isNewsGoal?: boolean,
+  hardRejectNewsUrlPatterns: string[] = [],
+): string[] {
+  if (!isNewsGoal) return [];
+
+  const urls = new Set<string>();
+  for (const item of items) {
+    const url = String(item.url || "").trim();
+    if (!url) continue;
+    if (isHardRejectedNewsUrlByPatterns(url, hardRejectNewsUrlPatterns)) {
+      urls.add(url);
+    }
+  }
+  return Array.from(urls);
+}
+
 export function filterUsefulItems(
   items: GatherableItem[],
   currentUrl: string,
   junkUrlPatterns?: string[],
   articleUrlPatterns?: string[],
   isNewsGoal?: boolean,
+  hardRejectNewsUrlPatterns: string[] = [],
 ): GatherableItem[] {
   const candidates: GatherableItem[] = items.flatMap((item) => {
     const headline = (item.headline || item.text || "").trim();
@@ -67,6 +123,7 @@ export function filterUsefulItems(
     const url = item.url;
     if (url && url === currentUrl) return [];
     if (url && JUNK_URL_PATTERNS.some((re) => re.test(url))) return [];
+    if (isNewsGoal && url && isHardRejectedNewsUrlByPatterns(url, hardRejectNewsUrlPatterns)) return [];
     if (isNewsGoal && !url) return [];
 
     if (url && junkUrlPatterns && junkUrlPatterns.length > 0) {

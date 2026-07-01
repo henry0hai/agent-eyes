@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  collectHardRejectedNewsUrls,
   filterUsefulItems,
   getFallbackNewsListingUrls,
   getNewsCollectionStatus,
@@ -46,6 +47,51 @@ describe("news-gathering helpers", () => {
     expect(items).toHaveLength(2);
     expect(items[0].urlConfidence).toBe("high");
     expect(items[1].urlConfidence).toBe("low");
+  });
+
+  it("hard-rejects podcast and generic section hubs for news goals", () => {
+    const hardRejectRules = [
+      "^https?://(?:www\\.)?vnexpress\\.net/vne-go/podcast(?:/|$)",
+      "^https?://(?:www\\.)?vnexpress\\.net/podcast(?:/|$)",
+      "^https?://(?:www\\.)?vnexpress\\.net/(?:video|videos|photo|photos|gallery)(?:/|$)",
+      "^https?://(?:www\\.)?vnexpress\\.net/tin-moi-nhat(?:\\.html?|\\.htm)?(?:/|$)",
+    ];
+    const items = filterUsefulItems(
+      [
+        { headline: "Podcast showcase", text: "Body", url: "https://vnexpress.net/vne-go/podcast" },
+        { headline: "Video hub", text: "Body", url: "https://vnexpress.net/video" },
+        { headline: "Generic latest hub", text: "Body", url: "https://vnexpress.net/tin-moi-nhat.htm" },
+        { headline: "Real article", text: "Body", url: "https://vnexpress.net/kinh-doanh/thi-truong-bat-dong-san-1234567.html" },
+      ],
+      "https://vnexpress.net/",
+      [],
+      [],
+      true,
+      hardRejectRules,
+    );
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.url).toContain("1234567");
+  });
+
+  it("collects hard-rejected news URLs so skill manager can learn domain junk patterns", () => {
+    const hardRejectRules = [
+      "^https?://(?:www\\.)?vnexpress\\.net/vne-go/podcast(?:/|$)",
+      "^https?://(?:www\\.)?vnexpress\\.net/(?:video|videos)(?:/|$)",
+    ];
+    const rejected = collectHardRejectedNewsUrls(
+      [
+        { headline: "Podcast", url: "https://vnexpress.net/vne-go/podcast" },
+        { headline: "Video", url: "https://vnexpress.net/video" },
+        { headline: "Article", url: "https://vnexpress.net/thoi-su/ban-tin-1234567.html" },
+      ],
+      true,
+      hardRejectRules,
+    );
+
+    expect(rejected).toContain("https://vnexpress.net/vne-go/podcast");
+    expect(rejected).toContain("https://vnexpress.net/video");
+    expect(rejected).not.toContain("https://vnexpress.net/thoi-su/ban-tin-1234567.html");
   });
 
   it("computes shortfall against the 80 percent threshold", () => {

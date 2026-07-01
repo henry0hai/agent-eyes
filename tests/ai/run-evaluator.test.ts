@@ -37,6 +37,14 @@ describe("isLikelyArticleUrl", () => {
     expect(isLikelyArticleUrl("https://example.com/tips")).toBe(false);
   });
 
+  it("should reject podcast and generic section-hub URLs", () => {
+    expect(isLikelyArticleUrl("https://vnexpress.net/vne-go/podcast")).toBe(false);
+    expect(isLikelyArticleUrl("https://vnexpress.net/podcast")).toBe(false);
+    expect(isLikelyArticleUrl("https://vnexpress.net/tin-moi-nhat.htm")).toBe(false);
+    expect(isLikelyArticleUrl("https://vnexpress.net/thoi-su")).toBe(false);
+    expect(isLikelyArticleUrl("https://example.com/news")).toBe(false);
+  });
+
   it("should accept URLs with two-segment paths (not hub-like)", () => {
     expect(isLikelyArticleUrl("https://example.com/news/world")).toBe(true);
     expect(isLikelyArticleUrl("https://example.com/articles/featured")).toBe(true);
