@@ -173,7 +173,7 @@ NODE_OPTIONS='--max-old-space-size=2048' npm test
    ollama ps
    ```
 
-3. **Consensus runs (Phase 3)**
+4. **Consensus runs (Phase 3)**
    - Multiple extraction passes take longer
    - Default: 3 runs
 
@@ -211,6 +211,40 @@ NODE_OPTIONS='--max-old-space-size=2048' npm test
 ---
 
 ### Browser Automation
+
+#### Fatal `McpError: MCP error -32001: Request timed out` After "Blocking premature complete"
+
+**Symptom**:
+
+- Agent logs show a valid synthesized answer attempt
+- Then: `Blocking premature complete: X/Y items collected`
+- Then session closes with `MCP error -32001: Request timed out`
+
+**Root Cause**:
+
+- Completion gate correctly blocks early finalize for item-collection goals.
+- Recovery path immediately calls follow-up tools (for example, `browser_analyze_page`) that may exceed timeout on heavy pages.
+- If tool-call exceptions are not handled as recoverable errors, the run aborts and closes the MCP session.
+
+**Current Behavior**:
+
+- `examples/general-agent-client.ts` shared tool wrapper catches MCP call exceptions and returns `Error: ...` strings.
+- Recovery logic can continue/fallback instead of crashing the whole run on one timeout.
+
+**Mitigations**:
+
+```bash
+# Increase navigation timeout for heavier pages
+AGENT_EYE_NAV_TIMEOUT_MS=60000
+
+# Keep Ollama warm and stable (reduces downstream latency)
+OLLAMA_NUM_CTX=16384
+OLLAMA_KEEP_ALIVE=10m
+```
+
+**Operational Tip**:
+
+- For collection goals (for example, "10 news items"), expect the 80% quality threshold gate to trigger by design when too few valid items are gathered. This is a safety feature, not a failure.
 
 #### Navigation Fails, Page Not Loading
 

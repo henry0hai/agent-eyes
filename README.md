@@ -8,6 +8,7 @@ Give AI agents eyes on the web. Agent Eye is an MCP server that wraps Playwright
 - Search, interact, screenshot, content extraction, JS evaluation tools
 - **5-Phase LLM-based DOM extraction** (chunking, reconciliation, consensus voting, caching, field thresholds)
 - **Goal Planner preamble** — sanitizes the user goal, extracts entities, selects a browsing strategy, and decomposes into atomic sub-tasks before the step loop starts
+- **News-gathering hardening** — quality gates block premature completion, URL-confidence filtering prefers real article links, and deterministic recovery (scroll + listing fallback) gathers missing items
 - AI workflow orchestration tool powered by Ollama
 - Session persistence with cookie save/load per profile
 - Domain allowlist/denylist checks
@@ -155,6 +156,20 @@ Step budget scale:
 Input: `goal`, `model`, `allowPreflightSearch`, `replanCount`, `completedSubTaskIds`  
 Output: `GoalPlan` — `sanitizedGoal`, `entities`, `strategy`, `strategyRationale`, `subTasks[]`
 
+## General Agent Hardening (News Workflows)
+
+The example general agent loop (`examples/general-agent-client.ts`) now includes practical safeguards for news-list goals (for example, "summarize 10 news items"):
+
+- **Completeness gate**: blocks `complete`/`advance_subtask` when collected items are below an 80% threshold of requested count.
+- **Smart URL quality filter**: for news goals, extracted items are scored (`high` vs `low` article confidence). If enough high-confidence items exist, low-confidence hub/category URLs are excluded.
+- **Deterministic recovery path**: when shortfall is detected, the agent tries infinite scroll re-analysis first, then navigates to fallback listing URLs from learned skills/fixed paths.
+- **Prompt smart-chunking for focused content**: prompt context prefers semantic section boundaries over blind character slicing, improving downstream synthesis quality.
+- **Post-run scoring**: heuristic evaluator is the default production gate; optional LLM-judge exists for deeper semantic audits.
+
+Important runtime behavior:
+
+- MCP tool timeouts in the general-agent loop are now handled as recoverable tool errors in the shared tool wrapper, so recovery flows do not crash the full session on a single timeout.
+
 ## Session Persistence
 
 Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
@@ -168,9 +183,11 @@ Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
 Some websites employ aggressive bot detection (such as CAPTCHAs, Cloudflare walls, or login requirements). To prevent your agent from being blocked:
 
 1. **Warm the session**: Run the warming script to manually open a non-headless browser window:
+
    ```bash
    npm run warm-session
    ```
+
 2. **Solve challenges manually**: Interact with the page (e.g. solve the CAPTCHA, log in, or accept cookies) in the opened browser window. This saves the verified session cookies to your persistent profile.
 3. **Run your agent**: The agent will automatically reuse these saved cookies on subsequent runs to bypass the verification check. Note that cookies and sessions expire over time, so you may need to run `npm run warm-session` again if the agent starts encountering bot blocks.
 

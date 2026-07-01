@@ -13,6 +13,7 @@ import { OllamaClient } from "../ai/ollama-client.js";
 import { SkillManager } from "../ai/skill-manager.js";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as os from "node:os";
 import {
   chunkHtml,
   summarizeChunks,
@@ -36,6 +37,53 @@ const analyzePageInputSchema = z.object({
   /** Ollama model name */
   model: z.string().optional().default(process.env.OLLAMA_MODEL || "gemma4:e4b-it-q4_K_M"),
 });
+
+function sanitizeForFilename(input: string): string {
+  return input.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "page";
+}
+
+async function maybeSpillFocusedContent(domain: string, focusedContent: string): Promise<{
+  focusedContent: string;
+  focusedContentChars: number;
+  focusedContentSpilled: boolean;
+  focusedContentFile: string | null;
+  focusedContentChunkChars: number;
+  focusedContentChunkCount: number;
+}> {
+  const totalChars = focusedContent.length;
+  const chunkChars = ANALYSIS_CHUNK_CHARS;
+  const chunkCount = Math.ceil(totalChars / Math.max(chunkChars, 1));
+
+  if (
+    !config.content.focusedContentSpillToDisk
+    || totalChars <= config.content.focusedContentSpillThresholdChars
+  ) {
+    return {
+      focusedContent,
+      focusedContentChars: totalChars,
+      focusedContentSpilled: false,
+      focusedContentFile: null,
+      focusedContentChunkChars: chunkChars,
+      focusedContentChunkCount: chunkCount,
+    };
+  }
+
+  const spillDir = path.join(os.tmpdir(), "agent-eye-focused-content");
+  await fs.mkdir(spillDir, { recursive: true });
+  const fileName = `${sanitizeForFilename(domain)}-${Date.now()}.txt`;
+  const filePath = path.join(spillDir, fileName);
+  await fs.writeFile(filePath, focusedContent, "utf8");
+
+  return {
+    // Return only a preview in the payload; full content is in focusedContentFile.
+    focusedContent: focusedContent.slice(0, config.content.focusedContentPayloadPreviewChars),
+    focusedContentChars: totalChars,
+    focusedContentSpilled: true,
+    focusedContentFile: filePath,
+    focusedContentChunkChars: chunkChars,
+    focusedContentChunkCount: chunkCount,
+  };
+}
 
 async function extractYouTubeMetadata(page: any): Promise<{
   title: string | null;
@@ -164,7 +212,7 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
             }
 
             let focusedContent = cached.pattern.contentSelectors.length > 0
-              ? extractWithSelectors(html, cached.pattern.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
+              ? extractWithSelectors(html, cached.pattern.contentSelectors, ANALYSIS_CHUNK_CHARS * config.content.focusedContentChunkMultiplier)
               : "";
             const items = cached.pattern.contentSelectors.length > 0
               ? extractStructuredItems(html, url, cached.pattern.contentSelectors)
@@ -214,6 +262,8 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
             const shouldRefresh = staleByFailures || (staleByContent && staleBySelector);
 
             if (!shouldRefresh) {
+              const focusedMeta = await maybeSpillFocusedContent(domain, focusedContent);
+
               skillManager.recordPatternSuccess(domain, cached.pattern.urlPattern);
 
               const payload = {
@@ -224,8 +274,12 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
                 contentSelectors: cached.pattern.contentSelectors,
                 noiseSelectors: cached.pattern.noiseSelectors,
                 extractionHints: cached.pattern.extractionHints,
-                focusedContent,
-                focusedContentChars: focusedContent.length,
+                focusedContent: focusedMeta.focusedContent,
+                focusedContentChars: focusedMeta.focusedContentChars,
+                focusedContentSpilled: focusedMeta.focusedContentSpilled,
+                focusedContentFile: focusedMeta.focusedContentFile,
+                focusedContentChunkChars: focusedMeta.focusedContentChunkChars,
+                focusedContentChunkCount: focusedMeta.focusedContentChunkCount,
                 items,
                 itemCount: items.length,
                 interactives,
@@ -301,7 +355,7 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
         }
 
         let focusedContent = pageMap.contentSelectors.length > 0
-          ? extractWithSelectors(html, pageMap.contentSelectors, ANALYSIS_CHUNK_CHARS * 2)
+          ? extractWithSelectors(html, pageMap.contentSelectors, ANALYSIS_CHUNK_CHARS * config.content.focusedContentChunkMultiplier)
           : "";
         const items = pageMap.contentSelectors.length > 0
           ? extractStructuredItems(html, url, pageMap.contentSelectors)
@@ -331,6 +385,8 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           }
         }
 
+        const focusedMeta = await maybeSpillFocusedContent(domain, focusedContent);
+
         // Selector diagnostics: how many of the saved selectors actually match
         const $ = load(html);
         const selectorDiagnostics = pageMap.contentSelectors.map((selector) => {
@@ -352,8 +408,12 @@ export function registerBrowserAnalyzePageTool(server: McpServer, sessionManager
           contentSelectors: pageMap.contentSelectors,
           noiseSelectors: pageMap.noiseSelectors,
           overallSummary: pageMap.overallSummary,
-          focusedContent,
-          focusedContentChars: focusedContent.length,
+          focusedContent: focusedMeta.focusedContent,
+          focusedContentChars: focusedMeta.focusedContentChars,
+          focusedContentSpilled: focusedMeta.focusedContentSpilled,
+          focusedContentFile: focusedMeta.focusedContentFile,
+          focusedContentChunkChars: focusedMeta.focusedContentChunkChars,
+          focusedContentChunkCount: focusedMeta.focusedContentChunkCount,
           items,
           itemCount: items.length,
           interactives,

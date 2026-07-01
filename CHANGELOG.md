@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-06-30
+
+### Added
+
+- **News Collection Quality Gates (General Agent Loop)**
+  - Added threshold-based guards in `examples/general-agent-client.ts` to block premature `complete` and `advance_subtask` when collection goals do not meet minimum coverage (80% of requested item count).
+  - Added deterministic shortfall recovery path: infinite-scroll re-analysis first, then fallback listing-page navigation.
+
+- **Prompt Smart-Chunking for Focused Content**
+  - Updated focused-content prompt construction to favor semantic section boundaries over blind offset slicing, improving context completeness for synthesis.
+
+### Changed
+
+- **News Item Filtering Strategy**
+  - Updated `src/ai/news-gathering.ts` item filtering to prioritize high-confidence article URLs and suppress low-confidence hub/category links when sufficient high-confidence items are available.
+
+- **Post-Run Evaluation Positioning**
+  - Heuristic evaluator remains the primary operational scorer for speed/stability; LLM-judge remains optional for deeper semantic review.
+
+### Fixed
+
+- **MCP Timeout Crash in Recovery Flow**
+  - Hardened `examples/general-agent-client.ts` shared MCP tool wrapper to catch `client.callTool()` exceptions and return recoverable `Error: ...` results, preventing full-session aborts on single `-32001` timeout events during shortfall recovery.
+
+### Documentation
+
+- Updated `README.md`, `ARCHITECTURE.md`, and `TROUBLESHOOTING.md` to reflect the news-gathering hardening pipeline, timeout-safe recovery behavior, and evaluator usage guidance.
+
 ## [1.1.2] - 2026-06-29
 
 ### Added

@@ -143,7 +143,7 @@ export class SessionManager {
     const mode = options.mode ?? "persistent";
     const profile = options.profile?.trim() || "default";
     const timeoutMs = options.timeoutMs ?? config.browser.defaultNavigationTimeoutMs;
-    const waitFor = options.waitFor ?? "networkidle";
+    const waitFor = options.waitFor ?? "domcontentloaded";
 
     const securityConfig = createDomainSecurityConfig(this.domainSecurityMode, Array.from(this.allowedDomains));
     if (!isDomainAllowed(options.url, securityConfig)) {
