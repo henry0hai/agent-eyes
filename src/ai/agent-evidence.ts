@@ -97,9 +97,65 @@ export function buildStrictEvidenceBlob(state: GeneralAgentState): string {
     .slice(0, 60)
     .map((it) => `${it.headline || ""} ${it.snippet || ""} ${it.url || ""}`)
     .join("\n");
-  const raw = `${state.currentUrl}\n${state.focusedContent}\n${found}\n${state.collectedData.join("\n")}`.toLowerCase();
+  // Exclude interaction logs, navigation logs, and completed subtask status logs to prevent false evidence triggers
+  const filteredData = state.collectedData.filter((fact) => {
+    const lower = fact.toLowerCase();
+    return (
+      !lower.startsWith("navigated to:") &&
+      !lower.includes("clicked") &&
+      !lower.includes("recovery") &&
+      !lower.includes("completed")
+    );
+  });
+  const raw = `${state.currentUrl}\n${state.focusedContent}\n${found}\n${filteredData.join("\n")}`.toLowerCase();
   return stripDiacritics(raw);
 }
+
+/**
+ * Helper to check if showtimes in collectedData match the target cinema on cgv.vn.
+ * Returns true if showtimes exist in memory but none of their ticket booking URLs
+ * match the site ID of the target cinema.
+ */
+export function isCgvShowtimeMismatch(state: GeneralAgentState, targetCinema: string | undefined): boolean {
+  if (!targetCinema || !/cgv\.vn/.test(state.currentUrl || "")) {
+    return false;
+  }
+
+  const targetCinemaTokens = normalizeWords(targetCinema)
+    .filter((w) => !["cgv", "mall", "aeon", "cinema", "theatre", "theater"].includes(w));
+  if (targetCinemaTokens.length === 0) return false;
+
+  let targetSiteId: string | null = null;
+  for (const fact of state.collectedData) {
+    if (fact.includes("Clickable widget:") && fact.includes("cgv_site_")) {
+      const match = fact.match(/cgv_site_(\d+)/);
+      if (match) {
+        const siteId = match[1];
+        const factNormalized = stripDiacritics(fact.toLowerCase());
+        const matches = targetCinemaTokens.every((tok) => factNormalized.includes(tok));
+        if (matches) {
+          targetSiteId = siteId;
+          break;
+        }
+      }
+    }
+  }
+
+  if (targetSiteId) {
+    const foundItems = extractFoundItems(state.collectedData);
+    const showtimeUrls = foundItems
+      .map((it) => it.url || "")
+      .filter((url) => url.includes("booking/tickets/site/"));
+
+    if (showtimeUrls.length > 0) {
+      const hasMatchingSiteId = showtimeUrls.some((url) => url.includes(`/site/${targetSiteId}/`));
+      return !hasMatchingSiteId;
+    }
+  }
+
+  return false;
+}
+
 
 export function getShowtimeGoalStatus(
   state: GeneralAgentState,
@@ -127,9 +183,13 @@ export function getShowtimeGoalStatus(
   const hasMovie = targetMovie.length > 0 ? blob.includes(targetMovie) : true;
 
   const targetCinema = entities?.cinemas?.[0] as string | undefined;
-  const hasCinema = targetCinema
+  let hasCinema = targetCinema
     ? containsTargetCinema(blob, targetCinema)
     : /\bcgv\b|cinema|theatre|theater/.test(blob);
+
+  if (hasCinema && isCgvShowtimeMismatch(state, targetCinema)) {
+    hasCinema = false;
+  }
 
   const hasTomorrowSignal = hasRequestedTomorrowSignal(blob, entities, goalText);
 
@@ -466,7 +526,10 @@ export function verifySubTaskEvidence(
     const targetMovie = entities?.movies?.[0] as string | undefined;
     const targetCinema = entities?.cinemas?.[0] as string | undefined;
     const hasMovie = !targetMovie || strictEvidenceBlob.includes(targetMovie.toLowerCase());
-    const hasCinema = containsTargetCinema(strictEvidenceBlob, targetCinema);
+    let hasCinema = containsTargetCinema(strictEvidenceBlob, targetCinema);
+    if (hasCinema && isCgvShowtimeMismatch(state, targetCinema)) {
+      hasCinema = false;
+    }
     const hasDate = hasRequestedTomorrowSignal(strictEvidenceBlob, entities, state.plan?.sanitizedGoal ?? "");
     const hasTimes = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(strictEvidenceBlob) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(strictEvidenceBlob);
     if (!(hasMovie && hasCinema && hasDate && hasTimes)) {

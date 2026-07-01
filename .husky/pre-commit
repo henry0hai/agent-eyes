@@ -1,7 +1,22 @@
 #!/bin/sh
 
+# Git hooks launched from GUI clients often have a minimal PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 echo "🧪 Running tests before commit..."
-npm test
+
+if command -v pnpm >/dev/null 2>&1; then
+  pnpm test
+elif command -v npm >/dev/null 2>&1; then
+  npm test
+elif command -v yarn >/dev/null 2>&1; then
+  yarn test
+else
+  echo ""
+  echo "❌ No supported package manager found in PATH (pnpm/npm/yarn)."
+  echo "Install one or update .husky/pre-commit to run tests another way."
+  exit 127
+fi
 
 if [ $? -ne 0 ]; then
   echo ""

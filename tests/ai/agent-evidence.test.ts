@@ -3,6 +3,8 @@ import {
   getRememberedBookingButtonSelector,
   isOverlyGenericClickTarget,
   verifySubTaskEvidence,
+  isCgvShowtimeMismatch,
+  buildStrictEvidenceBlob,
 } from "../../src/ai/agent-evidence.js";
 import { createInitialGeneralAgentState } from "../../src/ai/general-agent-state.js";
 import type { SubTask } from "../../src/ai/goal-planner.js";
@@ -123,3 +125,45 @@ describe("agent-evidence — navigate sub-task verification", () => {
     expect(result.reason).toContain("Cinema/date selection not verified yet");
   });
 });
+
+describe("agent-evidence — cgv showtime matching and log filtering", () => {
+  it("filters click/navigation/completed logs from strict evidence blob", () => {
+    const state = createInitialGeneralAgentState();
+    state.currentUrl = "https://www.cgv.vn/default/minions-monsters.html";
+    state.focusedContent = "minions movie schedule widget";
+    state.collectedData = [
+      "Navigated to: https://www.cgv.vn/default/minions-monsters.html",
+      "Clickable widget: selector=\"#cgv_site_012\" text=\"CGV Aeon Tân Phú\"",
+      "Cinema match clicked: \"CGV Aeon Tân Phú\" (tag=SPAN, id=cgv_site_012)",
+      "Recovery: Clicked cinema by text match (CGV AEON MALL Tan Phu) → \"CGV Aeon Tân Phú\"",
+      "✅ Select the cinema and date to extract showtimes: completed (via cinema recovery click)",
+    ];
+
+    const blob = buildStrictEvidenceBlob(state);
+    expect(blob).toContain("cgv_site_012");
+    expect(blob).toContain("cgv aeon tan phu"); // from clickable widget
+    expect(blob).not.toContain("clicked");
+    expect(blob).not.toContain("recovery");
+    expect(blob).not.toContain("completed");
+  });
+
+  it("detects cgv showtime cinema mismatch", () => {
+    const state = createInitialGeneralAgentState();
+    state.currentUrl = "https://www.cgv.vn/default/minions-monsters.html";
+    state.collectedData = [
+      "Clickable widget: selector=\"#cgv_site_012\" text=\"CGV Aeon Tân Phú\"",
+      "Found: 12:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/004/seq/14551748/dy/20260702)",
+    ];
+
+    // CGV AEON MALL Tan Phu corresponds to cgv_site_012, so it expects site/012/ in showtimes.
+    // Since only site/004/ is present, it should detect a mismatch.
+    expect(isCgvShowtimeMismatch(state, "CGV AEON MALL Tan Phu")).toBe(true);
+
+    // If we add a matching showtime, it should not be a mismatch.
+    state.collectedData.push(
+      "Found: 16:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551750/dy/20260702)"
+    );
+    expect(isCgvShowtimeMismatch(state, "CGV AEON MALL Tan Phu")).toBe(false);
+  });
+});
+
