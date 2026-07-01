@@ -85,8 +85,12 @@ export function pickBestSerpResultUrl(state: GeneralAgentState): string | null {
   const items = extractFoundItems(state.collectedData).filter((it) => !!it.url);
   if (items.length === 0) return null;
 
+  const goalText = state.plan?.sanitizedGoal ?? "";
+  const showtimeStatus = getShowtimeGoalStatus(state, goalText);
+  const requiresScheduleStrictness = showtimeStatus.requiresStrictEvidence;
   const entities = state.plan?.entities;
   const movieTokens = normalizeWords(String(entities?.movies?.[0] ?? "")).slice(0, 3);
+  const movieSlug = movieTokens.join("-");
   const cinemaTokens = normalizeWords(String(entities?.cinemas?.[0] ?? ""))
     .filter((w) => !["cgv", "mall", "aeon", "cinema", "theatre", "theater"].includes(w))
     .slice(0, 3);
@@ -95,19 +99,31 @@ export function pickBestSerpResultUrl(state: GeneralAgentState): string | null {
     const u = String(it.url || "").toLowerCase();
     const text = `${it.headline || ""} ${it.snippet || ""} ${it.url || ""}`.toLowerCase();
     let score = 0;
-    if (/cgv\.vn/.test(u)) score += 80;
+    const isCgv = /cgv\.vn/.test(u);
+    if (isCgv) score += 80;
     if (/\/supergirl|\/default\/.+supergirl|\/en\/.+supergirl/.test(u)) score += 60;
     if (/\/cinox\//.test(u)) score += 30;
     for (const t of movieTokens) if (text.includes(t)) score += 20;
     for (const t of cinemaTokens) if (text.includes(t)) score += 25;
+    if (requiresScheduleStrictness && !isCgv) score -= 200;
     if (/google\./.test(u)) score -= 100;
     return { url: it.url as string, score };
   });
 
   scored.sort((a, b) => b.score - a.score);
   const best = scored[0];
-  if (!best || best.score < 40) return null;
-  return best.url;
+  if (best && best.score >= 40) {
+    return best.url;
+  }
+
+  // Schedule goals on cgv.vn are frequently blocked by noisy SERPs. If no
+  // strong CGV candidate exists but we have a movie entity, try the canonical
+  // direct movie-page pattern used by CGV.
+  if (requiresScheduleStrictness && movieSlug) {
+    return `https://www.cgv.vn/default/${movieSlug}.html`;
+  }
+
+  return null;
 }
 
 /**

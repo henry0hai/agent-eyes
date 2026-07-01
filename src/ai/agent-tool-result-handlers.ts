@@ -95,6 +95,26 @@ export function applyToolResult(args: ApplyToolResultArgs): ApplyToolResultOutco
             .map((r: any, i: number) => `${i + 1}. **${r.title}**\n   URL: ${r.url}\n   Snippet: ${r.snippet || "no snippet available"}`)
             .join("\n\n");
           blocks.push(`### Search Results\n${resList}`);
+
+          // Store top SERP results in the same canonical Found: shape used by
+          // page analysis so downstream selectors (SERP escape, deep-research,
+          // chunked-answer builder) can consume them via extractFoundItems().
+          let storedFound = 0;
+          const topResults = parsed.results.slice(0, 10);
+          for (const r of topResults) {
+            const headline = String(r?.title || "item").trim();
+            const snippetRaw = String(r?.snippet || "").trim();
+            const url = String(r?.url || "").trim();
+            const snippet = snippetRaw ? ` — ${snippetRaw}` : "";
+            const fact = `Found: ${headline}${snippet}${url ? ` (${url})` : ""}`;
+            if (!state.collectedData.includes(fact)) {
+              state.collectedData.push(fact);
+              storedFound++;
+            }
+          }
+          if (storedFound > 0) {
+            console.log(`📥 Search results stored: ${storedFound} Found: item(s).`);
+          }
         }
         state.focusedContent = blocks.join("\n\n");
         state.focusedContentSpilled = false;

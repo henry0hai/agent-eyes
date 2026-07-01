@@ -287,7 +287,22 @@ export function getRememberedTomorrowDateSelector(state: GeneralAgentState, enti
 
 export function isOverlyGenericClickTarget(target: string): boolean {
   const t = target.trim().toLowerCase();
-  return ["a", "button", "div", "span", "li", "div.day"].includes(t);
+  return [
+    "a",
+    "button",
+    "div",
+    "span",
+    "li",
+    "div.day",
+    "#colorbox",
+    ".cboxoverlay",
+    ".cboxwrapper",
+    ".modal",
+    ".overlay",
+    ".ui-widget-overlay",
+    "body",
+    "html",
+  ].includes(t);
 }
 
 export function getRememberedBookingButtonSelector(state: GeneralAgentState): string | null {
@@ -296,9 +311,11 @@ export function getRememberedBookingButtonSelector(state: GeneralAgentState): st
 
   const preferred = widgetFacts.find((f) => {
     const lower = f.toLowerCase();
+    const textMatch = f.match(/text="([^"]+)"/i);
+    const textLower = (textMatch?.[1] ?? "").toLowerCase();
     return (
       /btn-booking|quickbooking/.test(lower) &&
-      (/mua vé|buy|book/.test(lower))
+      (/mua vé|buy|book/.test(textLower))
     );
   }) || widgetFacts.find((f) => /btn-booking|quickbooking/i.test(f));
 
@@ -358,6 +375,83 @@ export function verifySubTaskEvidence(
 
   const evidenceBlob = `${state.focusedContent} ${state.collectedData.join(" ")} ${state.currentUrl}`.toLowerCase();
   const strictEvidenceBlob = buildStrictEvidenceBlob(state);
+
+  const isNavigateTask = /\bnavigate\b|\bgoto\b|deep-?link|landing|open\s+the\s+.*\s+page|search\s+or\s+navigate/.test(
+    subTaskText,
+  );
+  const targetMovie = String(entities?.movies?.[0] ?? "").trim();
+  const targetMovieWords = normalizeWords(targetMovie);
+  const movieMentionedInSubtask =
+    /\bmovie\b|movie\s+page|movie\s+details|dedicated\s+movie/.test(subTaskText)
+    || targetMovieWords.some((w) => subTaskText.includes(w));
+
+  const criteriaText = String(subTask.successCriteria ?? "").toLowerCase();
+  const hintedUrl = criteriaText.match(/https?:\/\/\S+/)?.[0] ?? "";
+
+  if (isNavigateTask && !movieMentionedInSubtask && hintedUrl) {
+    const currentUrlNorm = stripDiacritics(String(state.currentUrl || "").toLowerCase());
+    const hintedNorm = stripDiacritics(hintedUrl.toLowerCase());
+    if (currentUrlNorm.includes(hintedNorm)) {
+      return { ok: true };
+    }
+  }
+
+  if (isNavigateTask && movieMentionedInSubtask) {
+    const targetCinema = String(entities?.cinemas?.[0] ?? "").trim();
+
+    const normalizeSlug = (s: string): string => normalizeWords(s).join("-");
+    const expectedSlug =
+      normalizeSlug(targetMovie) ||
+      normalizeSlug(targetCinema) ||
+      (hintedUrl ? normalizeSlug(hintedUrl.split("/").pop() || "") : "");
+
+    const currentUrlNorm = stripDiacritics(String(state.currentUrl || "").toLowerCase());
+    let pathNorm = "";
+    let hostname = "";
+    try {
+      const u = new URL(state.currentUrl);
+      pathNorm = stripDiacritics(u.pathname.toLowerCase());
+      hostname = stripDiacritics(u.hostname.toLowerCase());
+    } catch {
+      // Keep empty path/host and fall back to conservative checks.
+    }
+    const pageNorm = stripDiacritics(`${state.overallSummary} ${state.focusedContent}`.toLowerCase());
+    const movieNorm = stripDiacritics(targetMovie.toLowerCase());
+    const cinemaNorm = stripDiacritics(targetCinema.toLowerCase());
+    const isSerpLike =
+      state.currentPageType === "search-results"
+      || /(^|\.)google\./.test(hostname)
+      || pathNorm === "/search";
+
+    const landedByUrl = !isSerpLike && expectedSlug.length > 0 && pathNorm.includes(expectedSlug.replace(/-+/g, "-"));
+    const landedByMovie = !isSerpLike && movieNorm.length > 0 && pageNorm.includes(movieNorm);
+    const landedByCinema = !isSerpLike && cinemaNorm.length > 0 && containsTargetCinema(pageNorm, targetCinema);
+    const landedByHintedUrl = hintedUrl.length > 0 && currentUrlNorm.includes(stripDiacritics(hintedUrl.toLowerCase()));
+
+    const hasLandingEvidence = landedByUrl || landedByMovie || landedByCinema || landedByHintedUrl;
+    if (!hasLandingEvidence) {
+      const targetLabel = targetMovie || targetCinema || hintedUrl || "target page";
+      return {
+        ok: false,
+        reason: `Sub-task requires landing on ${targetLabel}; still on ${state.currentUrl}`,
+      };
+    }
+  }
+
+  const isCinemaDateSelectionTask =
+    /verify\s+date\s+tabs|date\s+tabs|date\s+options|select\s+.*cinema|target\s+cinema/.test(subTaskText)
+    && /cinema|cgv|mall|aeon|date|tomorrow/.test(subTaskText);
+  if (isCinemaDateSelectionTask) {
+    const targetCinema = entities?.cinemas?.[0] as string | undefined;
+    const hasCinemaEvidence = containsTargetCinema(strictEvidenceBlob, targetCinema);
+    const hasDateTabEvidence = /date tab:|onclick\*='20\d{6}'|getscheduledate|cgv\d{8}/i.test(strictEvidenceBlob);
+    if (!hasCinemaEvidence || !hasDateTabEvidence) {
+      return {
+        ok: false,
+        reason: "Cinema/date selection not verified yet. Need target cinema evidence plus concrete date-tab selectors.",
+      };
+    }
+  }
 
   if (isModalOrBookingSubTaskText(subTaskText) && !hasModalOpenEvidence(evidenceBlob)) {
     return {

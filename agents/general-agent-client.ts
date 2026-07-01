@@ -594,6 +594,18 @@ async function runAgent() {
         && decision.arguments?.action === "click"
         && state.consecutiveClickFailures >= 2
       ) {
+        const showtimeStatusForClickRecovery = getShowtimeGoalStatus(state, state.plan?.sanitizedGoal ?? goal);
+        if (showtimeStatusForClickRecovery.requiresStrictEvidence && showtimeStatusForClickRecovery.missing.includes("cinema")) {
+          const clickRecovery = await tryClickByCinemaTextRecovery(client, state, state.plan?.entities);
+          if (clickRecovery?.clicked) {
+            resultText = `Recovery: ${clickRecovery.summary}. Re-run browser_analyze_page to confirm the new page state.`;
+            state.history.push({ step, action: "click_recovery", result: resultText });
+            console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
+            await captureDebugScreenshot(client, step, "click_recovery");
+            continue;
+          }
+        }
+
         const dateRecovery = await tryWidgetActionRecovery(client, state, state.plan?.entities, {
           preferDateSelection: true,
         });
@@ -1006,9 +1018,22 @@ async function runAgent() {
           // --- Generic evidence verification for SPA workflows ---
           // Block advance if the sub-task requires specific interactions (select/filter/click)
           // but the expected entities/signals are not yet present in the page
+          if (
+            decision.action === "browser_extract_section"
+            && state.consecutiveExtractionFailures > 0
+          ) {
+            console.warn("⚠️ Blocking sub-task advance: extraction returned empty/low-quality content.");
+            state.history.push({
+              step,
+              action: "blocked_advance_subtask",
+              result: "Advance blocked — browser_extract_section returned empty/low-quality content; re-analyze and extract with concrete selectors.",
+            });
+            continue;
+          }
+
           const evidenceCheck = verifySubTaskEvidence(currentSubTask, state, state.plan?.entities);
           const isSPASubTask =
-            /select|filter|pick|choose|open|click|interact/.test(
+            /select|filter|pick|choose|open|click|interact|navigate|goto|deep-?link|search\s+or\s+navigate/.test(
               `${currentSubTask.title} ${currentSubTask.intent}`.toLowerCase(),
             ) &&
             (state.plan?.outputSpec?.requiresInteraction === true || /cinema|showtime|date|schedule|booking/.test(subTaskText));
