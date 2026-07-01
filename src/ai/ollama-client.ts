@@ -177,4 +177,11 @@ export class OllamaClient {
       return false;
     }
   }
+
+  /**
+   * Get the base URL of the Ollama instance
+   */
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
 }

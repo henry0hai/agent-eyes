@@ -42,6 +42,20 @@ export interface PagePattern {
   junkUrlPatterns?: string[];
   /** Regex patterns of known article URLs on this page. */
   articleUrlPatterns?: string[];
+  /** Deep-link shortcuts for common SPA workflows (e.g. direct to booking page). */
+  deepLinkHints?: Array<{
+    matchKeywords: string[];
+    targetUrl: string;
+    description: string;
+  }>;
+  /** Known interactive widget selectors for SPA navigation (e.g. dateTab, cinemaTab). */
+  widgetSelectors?: Record<string, string>;
+  /** AJAX endpoints fired on interactions (for monitoring network events). */
+  ajaxEndpoints?: Array<{
+    urlPattern: string;
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    description: string;
+  }>;
 }
 
 export interface DomainSkill {

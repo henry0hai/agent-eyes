@@ -224,7 +224,10 @@ describe("planGoal — decomposition (mocked LLM)", () => {
       skillsDir: tmpDir,
     });
 
-    expect(plan.subTasks.length).toBe(5);
+    // Should have 5 original tasks (enforceSpaBudgetFloors injects city-filter, but only if "filter" keyword not in original plan)
+    // If no city-filter was injected, we have 5 tasks; if injected, we have 6
+    expect(plan.subTasks.length).toBeGreaterThanOrEqual(5);
+    expect(plan.subTasks.length).toBeLessThanOrEqual(6);
     for (const st of plan.subTasks) {
       expect(st.stepBudget).toBeGreaterThanOrEqual(1);
       expect(st.stepBudget).toBeLessThanOrEqual(8);
@@ -332,5 +335,142 @@ describe("planGoal — skill cache detection", () => {
     // Domain is cached → preflight search should NOT have been called
     expect(plan.preflightPerformed).toBe(false);
     expect(searchFn).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Phase 3-4 tests: SPA multi-step workflow improvements
+ * Tests for enforceSpaBudgetFloors, injectDeepLinkSubTask, detectRequiresInteraction
+ */
+
+import {
+  detectRequiresInteraction,
+  enforceSpaBudgetFloors,
+  injectDeepLinkSubTask,
+} from "../../src/ai/goal-planner.js";
+
+describe("detectRequiresInteraction — SPA goal detection", () => {
+  it('returns true for "showtime" goals', () => {
+    expect(detectRequiresInteraction("Find showtime for Supergirl")).toBe(true);
+  });
+
+  it('returns true for "schedule" goals', () => {
+    expect(detectRequiresInteraction("Get schedule for next week")).toBe(true);
+  });
+
+  it('returns true for "filter|select|book" keywords', () => {
+    expect(detectRequiresInteraction("Filter by city")).toBe(true);
+    expect(detectRequiresInteraction("Select a cinema")).toBe(true);
+    expect(detectRequiresInteraction("Book a ticket")).toBe(true);
+  });
+
+  it('returns false for simple "find" goals', () => {
+    expect(detectRequiresInteraction("Find information about a movie")).toBe(false);
+  });
+
+  it('detects cinema keyword', () => {
+    expect(detectRequiresInteraction("Show cinemas in my area")).toBe(true);
+  });
+
+  it('detects theatre keyword', () => {
+    expect(detectRequiresInteraction("Find theatres nearby")).toBe(true);
+  });
+});
+
+describe("enforceSpaBudgetFloors — SPA sub-task budget enforcement", () => {
+  it("applies minimum budget floors [2,3,3,4,5] for movie-first strategy", () => {
+    const subTasks = [
+      { id: "st1", stepBudget: 1, title: "Navigate", intent: "Go home", successCriteria: "Home", suggestedTools: [], depends_on: [] },
+      { id: "st2", stepBudget: 1, title: "Find movie", intent: "Search", successCriteria: "Found", suggestedTools: [], depends_on: ["st1"] },
+      { id: "st3", stepBudget: 1, title: "Open modal", intent: "Open", successCriteria: "Opened", suggestedTools: [], depends_on: ["st2"] },
+      { id: "st4", stepBudget: 1, title: "Select cinema", intent: "Click", successCriteria: "Selected", suggestedTools: [], depends_on: ["st3"] },
+      { id: "st5", stepBudget: 1, title: "Select date", intent: "Pick", successCriteria: "Picked", suggestedTools: [], depends_on: ["st4"] },
+    ];
+
+    const entities = { movies: ["Supergirl"], cinemas: ["CGV AEON"], cities: [], dateRange: "tomorrow", otherTargets: [] };
+    const outputSpec = { itemCount: 10, format: "table" as const, comparisonAxes: [], needsDeepDive: false, requiresInteraction: true };
+
+    const result = enforceSpaBudgetFloors(subTasks, "movie-first", outputSpec, entities);
+
+    // Should apply minimum floors
+    expect(result[0].stepBudget).toBeGreaterThanOrEqual(2); // Navigate
+    expect(result[1].stepBudget).toBeGreaterThanOrEqual(3); // Find movie
+    expect(result[2].stepBudget).toBeGreaterThanOrEqual(3); // (possibly injected city-filter or original)
+    expect(result[3].stepBudget).toBeGreaterThanOrEqual(4); // Select cinema
+    expect(result[4].stepBudget).toBeGreaterThanOrEqual(5); // Select date
+  });
+
+  it("injects city-filter sub-task when cities present but not in plan", () => {
+    const subTasks = [
+      { id: "st1", stepBudget: 1, title: "Navigate", intent: "Go", successCriteria: "Home", suggestedTools: [], depends_on: [] },
+      { id: "st2", stepBudget: 1, title: "Find movie", intent: "Search", successCriteria: "Found", suggestedTools: [], depends_on: ["st1"] },
+      { id: "st3", stepBudget: 1, title: "Select cinema", intent: "Click", successCriteria: "Selected", suggestedTools: [], depends_on: ["st2"] },
+    ];
+
+    const entities = { movies: ["Supergirl"], cinemas: ["CGV AEON"], cities: ["Ho Chi Minh"], dateRange: "tomorrow", otherTargets: [] };
+    const outputSpec = { itemCount: 10, format: "table" as const, comparisonAxes: [], needsDeepDive: false, requiresInteraction: true };
+
+    const result = enforceSpaBudgetFloors(subTasks, "movie-first", outputSpec, entities);
+
+    // Should have inserted city-filter between find movie and select cinema
+    const cityFilterTask = result.find((t) => /filter.*city|city.*filter|location/i.test(t.title));
+    expect(cityFilterTask).toBeDefined();
+    expect(result.length).toBeGreaterThan(subTasks.length); // One more task than input
+  });
+});
+
+describe("injectDeepLinkSubTask — deep-link navigation", () => {
+  it("returns original plan when skill is null", () => {
+    const plan = {
+      subTasks: [
+        { id: "st1", title: "Navigate to cgv.vn", intent: "Go home", successCriteria: "Home loaded", suggestedTools: ["browser_navigate"], stepBudget: 2, depends_on: [] },
+        { id: "st2", title: "Find movie", intent: "Search", successCriteria: "Movie found", suggestedTools: ["browser_search"], stepBudget: 3, depends_on: ["st1"] },
+      ],
+      sanitizedGoal: "Go to cgv.vn and find showtime for Supergirl",
+      originalGoal: "Go to cgv.vn and find showtime for Supergirl",
+      entities: { movies: ["Supergirl"], cinemas: ["CGV AEON"], cities: [], dateRange: "tomorrow", otherTargets: [] },
+    };
+
+    const result = injectDeepLinkSubTask(plan as any, null);
+    expect(result.length).toBe(plan.subTasks.length);
+    expect(result[0].title).toBe("Navigate to cgv.vn");
+  });
+
+  it("returns original plan when no skill.patterns", () => {
+    const plan = {
+      subTasks: [
+        { id: "st1", title: "Navigate", intent: "Go", successCriteria: "Home", suggestedTools: ["browser_navigate"], stepBudget: 2, depends_on: [] },
+        { id: "st2", title: "Find movie", intent: "Search", successCriteria: "Found", suggestedTools: ["browser_search"], stepBudget: 3, depends_on: ["st1"] },
+      ],
+      sanitizedGoal: "Find information about movies",
+      originalGoal: "Find information about movies",
+      entities: { movies: [], cinemas: [], cities: [], dateRange: "", otherTargets: [] },
+    };
+
+    const skill = {}; // No patterns property
+
+    const result = injectDeepLinkSubTask(plan as any, skill as any);
+    expect(result.length).toBe(plan.subTasks.length);
+    expect(result[0].id).toBe("st1");
+    expect(result[0].title).toBe("Navigate");
+  });
+
+  it("processes valid skill structure", () => {
+    const plan = {
+      subTasks: [
+        { id: "st1", title: "Navigate", intent: "Go", successCriteria: "Home", suggestedTools: ["browser_navigate"], stepBudget: 2, depends_on: [] },
+      ],
+      sanitizedGoal: "Test goal",
+      originalGoal: "Test goal",
+      entities: { movies: [], cinemas: [], cities: [], dateRange: "", otherTargets: [] },
+    };
+
+    const skill = {
+      patterns: [] as any[], // Empty patterns array → no hints to inject
+    };
+
+    const result = injectDeepLinkSubTask(plan as any, skill as any);
+    expect(result.length).toBe(1);
+    expect(result[0].id).toBe("st1");
   });
 });

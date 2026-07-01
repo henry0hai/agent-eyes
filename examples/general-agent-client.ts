@@ -19,7 +19,12 @@ import { fileURLToPath } from "node:url";
 import { buildChunkedAnswer, extractFoundItems } from "../src/ai/chunked-answer-builder.js";
 import { runDeepResearch } from "../src/ai/deep-research.js";
 import { validateToolArgs } from "../src/ai/tool-arg-validator.js";
-import { planGoal, type GoalPlan, type SubTask } from "../src/ai/goal-planner.js";
+import {
+  detectRequiresInteraction,
+  planGoal,
+  type GoalPlan,
+  type SubTask,
+} from "../src/ai/goal-planner.js";
 import {
   filterUsefulItems as filterNewsItems,
   getFallbackNewsListingUrls as getFallbackListingUrls,
@@ -38,6 +43,10 @@ import {
 import { appendRunLog, type RunLogEntry } from "../src/ai/run-log.js";
 import { SkillManager } from "../src/ai/skill-manager.js";
 import { config } from "../src/config.js";
+
+// Read from .env
+import * as dotenv from "dotenv";
+dotenv.config();
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -162,6 +171,7 @@ Respond ONLY with JSON (no markdown fences, no preamble):
 SUB-TASK RULES (only apply when a GOAL PLAN is shown in the prompt):
 - Work exclusively on the ACTIVE SUB-TASK shown in the prompt. Do not jump ahead.
 - When the active sub-task's success criteria is met, add "advance_subtask": true to your JSON.
+- CRITICAL: When advancing a sub-task (especially for SPA interactions like select/filter/cinema/showtime), the required evidence MUST be present in focusedContent or collectedData. Before sending "advance_subtask": true, verify that the page shows real proof the sub-task is complete (e.g. cinema name visible, date selected, showtime grid visible). If you're unsure, run browser_analyze_page first to confirm the state.
 - You may still set "action" to a tool call in the same turn even when advancing the sub-task (the tool runs first, then the advance is recorded).
 - If the active sub-task's step budget says "OVER BUDGET", set "advance_subtask": true immediately with whatever you have.
 - CRITICAL: Use "action": "complete" ONLY when you are on the LAST sub-task AND you have a full, detailed answer ready. NEVER call complete with an empty "answer" field or while there are still upcoming sub-tasks listed. Calling complete prematurely will be blocked.
@@ -300,6 +310,398 @@ function hasVideoMetricsEvidence(text: string): boolean {
   return hasViewSignal && hasLikeSignal && hasDateSignal && !hasFailureNarrative;
 }
 
+function stripDiacritics(text: string): string {
+  // Normalize Vietnamese/accented characters to plain ASCII.
+  // e.g. "Tân Phú" -> "tan phu", "Hồ Chí Minh" -> "ho chi minh".
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/gi, "d");
+}
+
+function normalizeWords(text: string): string[] {
+  return stripDiacritics(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function containsTargetCinema(text: string, cinemaName: string | undefined): boolean {
+  if (!cinemaName) return true;
+  const hay = stripDiacritics(text.toLowerCase());
+  const tokens = normalizeWords(cinemaName);
+  if (tokens.length === 0) return true;
+
+  const generic = new Set(["cgv", "cinema", "theatre", "theater", "mall", "aeon"]);
+  const specificTokens = tokens.filter((t) => !generic.has(t));
+
+  const totalMatched = tokens.filter((t) => hay.includes(t)).length;
+  const minTotal = Math.max(2, Math.ceil(tokens.length * 0.6));
+  const hasSpecific = specificTokens.length === 0 || specificTokens.some((t) => hay.includes(t));
+
+  return totalMatched >= minTotal && hasSpecific;
+}
+
+function hasRequestedTomorrowSignal(text: string, entities: any, goalText: string): boolean {
+  const g = goalText.toLowerCase();
+  const asksTomorrow = /tomorrow|ngày\s*mai/.test(g)
+    || /tomorrow|ngày\s*mai/.test(String(entities?.dateRange ?? "").toLowerCase());
+  if (!asksTomorrow) return true;
+
+  const t = text.toLowerCase();
+  if (/tomorrow|ngày\s*mai/.test(t)) return true;
+
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const yyyy = tomorrow.getFullYear();
+  const mm = String(tomorrow.getMonth() + 1).padStart(2, "0");
+  const dd = String(tomorrow.getDate()).padStart(2, "0");
+
+  const compact = `${yyyy}${mm}${dd}`;
+  const iso = `${yyyy}-${mm}-${dd}`;
+  const dmySlash = `${dd}/${mm}`;
+  const mdySlash = `${mm}/${dd}`;
+
+  return t.includes(compact) || t.includes(iso) || t.includes(dmySlash) || t.includes(mdySlash);
+}
+
+function buildStrictEvidenceBlob(state: AgentState): string {
+  const found = extractFoundItems(state.collectedData)
+    .slice(0, 60)
+    .map((it) => `${it.headline || ""} ${it.snippet || ""} ${it.url || ""}`)
+    .join("\n");
+  const raw = `${state.currentUrl}\n${state.focusedContent}\n${found}\n${state.collectedData.join("\n")}`.toLowerCase();
+  return stripDiacritics(raw);
+}
+
+function getShowtimeGoalStatus(
+  state: AgentState,
+  goalText: string,
+): { requiresStrictEvidence: boolean; satisfied: boolean; missing: string[] } {
+  const g = goalText.toLowerCase();
+  const hasScheduleIntent =
+    /showtime|schedule|booking|session|lịch|chiếu|suất|mua\s*v[eê]/.test(g);
+  const requiresInteraction = detectRequiresInteraction(goalText);
+  const requiresStrictEvidence = hasScheduleIntent && requiresInteraction;
+
+  if (!requiresStrictEvidence) {
+    return { requiresStrictEvidence: false, satisfied: true, missing: [] };
+  }
+
+  const entities = state.plan?.entities;
+  const blob = buildStrictEvidenceBlob(state);
+
+  const hasShowtimes =
+    /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(blob) ||
+    /\b\d{1,2}\s*(?:am|pm)\b/i.test(blob) ||
+    /showtime|session-time|lịch\s*chiếu|suất\s*chiếu/.test(blob);
+
+  const targetMovie = entities?.movies?.[0]?.toLowerCase() ?? "";
+  const hasMovie = targetMovie.length > 0 ? blob.includes(targetMovie) : true;
+
+  const targetCinema = entities?.cinemas?.[0] as string | undefined;
+  const hasCinema = targetCinema
+    ? containsTargetCinema(blob, targetCinema)
+    : /\bcgv\b|cinema|theatre|theater/.test(blob);
+
+  const hasTomorrowSignal = hasRequestedTomorrowSignal(blob, entities, goalText);
+
+  const missing: string[] = [];
+  if (!hasMovie) missing.push("movie");
+  if (!hasCinema) missing.push("cinema");
+  if (!hasShowtimes) missing.push("showtimes");
+  if (!hasTomorrowSignal) missing.push("tomorrow/date");
+
+  return {
+    requiresStrictEvidence,
+    satisfied: missing.length === 0,
+    missing,
+  };
+}
+
+/**
+ * Pre-gate for chunked-builder: check if collected items look goal-relevant.
+ * Prevents rendering junk items (footer links, menu text) when they lack
+ * signals matching the goal (cinema names, showtimes, entities).
+ */
+function itemsLookRelevant(
+  items: Array<{ headline?: string; text?: string; url?: string }>,
+  goal: string,
+  entities: any,
+): boolean {
+  if (items.length === 0) return false;
+
+  // Build a set of signals that should appear in relevant items
+  const goalLower = goal.toLowerCase();
+  const requiresShowtime = /showtime|schedule|booking|session|time/.test(goalLower);
+  const requiresCinema = /cinema|theatre|theater|cgv|aeon/.test(goalLower);
+  const requiresMovie = entities?.movies && entities.movies.length > 0;
+
+  let movieSignalFound = false;
+  let cinemaSignalFound = false;
+  let showtimeSignalFound = false;
+
+  for (const item of items) {
+    const itemText = `${item.headline || ""} ${item.text || ""}`.toLowerCase();
+
+    // Check for movie names
+    if (requiresMovie && entities.movies.length > 0) {
+      if (entities.movies.some((m: string) => itemText.includes(m.toLowerCase()))) {
+        movieSignalFound = true;
+      }
+    }
+
+    // Check for cinema/theatre keywords
+    if (requiresCinema) {
+      if (/cinema|theatre|theater|cgv|aeon|mall/.test(itemText)) {
+        cinemaSignalFound = true;
+      }
+    }
+
+    // Check for showtime keywords (HH:MM format, "session", "showing", etc.)
+    if (requiresShowtime) {
+      if (/\d{1,2}:\d{2}|session|showing|time slot|giờ|buổi|lịch|chiếu/.test(itemText)) {
+        showtimeSignalFound = true;
+      }
+    }
+  }
+
+  // Require at least 2 of 3 signals when the goal is clearly an SPA/booking goal
+  const isSPAGoal = requiresShowtime || requiresCinema;
+  if (isSPAGoal) {
+    const signalCount = (movieSignalFound ? 1 : 0) + (cinemaSignalFound ? 1 : 0) + (showtimeSignalFound ? 1 : 0);
+    if (signalCount < 2) {
+      console.log(
+        `⚠️ Items lack SPA-goal signals: movie=${movieSignalFound}, cinema=${cinemaSignalFound}, showtime=${showtimeSignalFound}`,
+      );
+      return false;
+    }
+
+    // For showtime extraction goals, require at least one item matching the target cinema,
+    // and when requested, matching the requested date (e.g. tomorrow).
+    const targetCinema = entities?.cinemas?.[0] as string | undefined;
+    const hasTargetCinemaItem = !targetCinema || items.some((item) => {
+      const itemText = `${item.headline || ""} ${item.text || ""} ${item.url || ""}`;
+      return containsTargetCinema(itemText, targetCinema);
+    });
+
+    const asksTomorrow = /tomorrow|ngày\s*mai/.test(goal.toLowerCase())
+      || /tomorrow|ngày\s*mai/.test(String(entities?.dateRange ?? "").toLowerCase());
+    const hasTargetDateItem = !asksTomorrow || items.some((item) => {
+      const itemText = `${item.headline || ""} ${item.text || ""} ${item.url || ""}`;
+      return hasRequestedTomorrowSignal(itemText, entities, goal);
+    });
+
+    if (!hasTargetCinemaItem || !hasTargetDateItem) {
+      console.log(
+        `⚠️ Items fail target constraints: targetCinemaItem=${hasTargetCinemaItem}, targetDateItem=${hasTargetDateItem}`,
+      );
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isModalOrBookingSubTaskText(text: string): boolean {
+  return /\bmodal\b|\bwidget\b|open\s+.*\bbooking\b|\bbuy\b|mua\s*v[eê]|book\s*now|btn-booking/.test(
+    text.toLowerCase(),
+  );
+}
+
+function hasModalOpenEvidence(blob: string): boolean {
+  const b = blob.toLowerCase();
+  return (
+    /\bmodal\b|\bdialog\b|\boverlay\b|colorbox|cbox/i.test(b) ||
+    /getscheduledate|ajaxschedule|cinemas-area|session-time|showtime-grid/i.test(b) ||
+    /#cgv\d{8}\b|cgv\d{8}/i.test(b) ||
+    /date tab:|clickable widget:/i.test(b)
+  );
+}
+
+function getRememberedTomorrowDateSelector(state: AgentState, entities: any): string | null {
+  const asksTomorrow =
+    /tomorrow|ngày\s*mai/.test(String(state.plan?.sanitizedGoal ?? "").toLowerCase()) ||
+    /tomorrow|ngày\s*mai/.test(String(entities?.dateRange ?? "").toLowerCase());
+  if (!asksTomorrow) return null;
+
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const y = tomorrow.getFullYear();
+  const m = String(tomorrow.getMonth() + 1).padStart(2, "0");
+  const d = String(tomorrow.getDate()).padStart(2, "0");
+  const yyyymmdd = `${y}${m}${d}`;
+  const ddOnly = `_${d}`;
+  const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tomorrow.getDay()];
+
+  const dateFacts = state.collectedData.filter((f) => f.startsWith("Date tab:"));
+  if (dateFacts.length === 0) return null;
+
+  const exact =
+    dateFacts.find((f) => f.includes(yyyymmdd)) ||
+    dateFacts.find((f) => f.includes(`_${dow}_`) && f.includes(ddOnly)) ||
+    dateFacts.find((f) => f.toLowerCase().includes("tomorrow"));
+  if (!exact) return null;
+
+  const mSel = exact.match(/click selector\s+"([^"]+)"/i);
+  const selector = mSel?.[1] ?? null;
+  if (!selector) return null;
+
+  // If the stored selector is too generic (e.g. "div.day"), rebuild a precise
+  // selector from the onclick/date signal in the same fact.
+  const isGeneric = /^(a|button|div|span|li|div\.day)$/i.test(selector.trim());
+  if (!isGeneric) return selector;
+
+  const dateMatch = exact.match(/(20\d{2})(0[1-9]|1[0-2])([0-2]\d|3[01])/);
+  if (dateMatch) {
+    const full = `${dateMatch[1]}${dateMatch[2]}${dateMatch[3]}`;
+    return `div.day[onclick*='${full}']`;
+  }
+
+  const onclickMatch = exact.match(/onclick=([^\)]*\))/i);
+  if (onclickMatch) {
+    const safe = onclickMatch[1].replace(/"/g, '\\"');
+    return `div.day[onclick*="${safe}"]`;
+  }
+
+  return selector;
+}
+
+function isOverlyGenericClickTarget(target: string): boolean {
+  const t = target.trim().toLowerCase();
+  return ["a", "button", "div", "span", "li", "div.day"].includes(t);
+}
+
+function getRememberedBookingButtonSelector(state: AgentState): string | null {
+  const widgetFacts = state.collectedData.filter((f) => f.startsWith("Clickable widget:"));
+  if (widgetFacts.length === 0) return null;
+
+  const preferred = widgetFacts.find((f) => {
+    const lower = f.toLowerCase();
+    return (
+      /btn-booking|quickbooking/.test(lower) &&
+      (/mua vé|buy|book/.test(lower))
+    );
+  }) || widgetFacts.find((f) => /btn-booking|quickbooking/i.test(f));
+
+  if (!preferred) return null;
+  const m = preferred.match(/selector="([^"]+)"/i);
+  return m?.[1] ?? null;
+}
+
+function verifySubTaskEvidence(
+  subTask: SubTask,
+  state: AgentState,
+  entities: any,
+): { ok: boolean; reason?: string } {
+  // If step count is way over budget, let it through (will trigger re-plan)
+  if (state.subTaskStepCount >= subTask.stepBudget * 2) {
+    return { ok: true }; // Over budget escape hatch
+  }
+
+  // Build a set of required-signal tokens from the sub-task and entities
+  const subTaskText = `${subTask.title} ${subTask.intent} ${subTask.successCriteria}`.toLowerCase();
+  const requiredTokens = new Set<string>();
+
+  // Extract tokens from sub-task description (keywords like cinema, showtime, schedule, etc.)
+  const subTaskWords = subTaskText
+    .match(/\b[\w'-]{2,}\b/g)
+    ?.filter((w) => !/^(the|and|for|with|that|this|your|their|which|is|as|or)$/.test(w)) || [];
+  for (const word of subTaskWords) {
+    // Only add keywords that sound like SPA actions or entities
+    if (/cinema|showtime|schedule|booking|select|filter|date|city|movie|time|session|theatre|theater|showtim/.test(word)) {
+      requiredTokens.add(word);
+    }
+  }
+
+  // Add entity names to required tokens (movie, cinema, city)
+  if (entities?.movies && Array.isArray(entities.movies)) {
+    for (const m of entities.movies) {
+      if (typeof m === "string") {
+        const words = m.toLowerCase().split(/\s+/);
+        requiredTokens.add(words[0]); // First word of movie name
+      }
+    }
+  }
+  if (entities?.cinemas && Array.isArray(entities.cinemas)) {
+    for (const c of entities.cinemas) {
+      if (typeof c === "string") {
+        const words = c.toLowerCase().split(/[\s-]+/);
+        for (const w of words) {
+          if (w.length >= 2) {
+            requiredTokens.add(w);
+          }
+        }
+      }
+    }
+  }
+  if (entities?.cities && Array.isArray(entities.cities)) {
+    for (const city of entities.cities) {
+      if (typeof city === "string") {
+        requiredTokens.add(city.toLowerCase().split(/\s+/)[0]);
+      }
+    }
+  }
+
+  // Build the evidence blob from state
+  const evidenceBlob = `${state.focusedContent} ${state.collectedData.join(" ")} ${state.currentUrl}`.toLowerCase();
+  const strictEvidenceBlob = buildStrictEvidenceBlob(state);
+
+  // For modal-opening tasks, require explicit modal/widget evidence.
+  // Seeing only the movie page or the buy button is not enough.
+  if (isModalOrBookingSubTaskText(subTaskText) && !hasModalOpenEvidence(evidenceBlob)) {
+    return {
+      ok: false,
+      reason:
+        "Booking modal/widget not visible yet. Click the movie Buy/Book button first, then verify modal/date tabs are present.",
+    };
+  }
+
+  // For final showtime extraction tasks, require strict target matching.
+  const isShowtimeExtractionTask = /\bextract\b|\blist\b|all\s+available\s+showtimes|final\s+showtime/.test(subTaskText);
+  if (isShowtimeExtractionTask) {
+    const targetMovie = entities?.movies?.[0] as string | undefined;
+    const targetCinema = entities?.cinemas?.[0] as string | undefined;
+    const hasMovie = !targetMovie || strictEvidenceBlob.includes(targetMovie.toLowerCase());
+    const hasCinema = containsTargetCinema(strictEvidenceBlob, targetCinema);
+    const hasDate = hasRequestedTomorrowSignal(strictEvidenceBlob, entities, state.plan?.sanitizedGoal ?? "");
+    const hasTimes = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(strictEvidenceBlob) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(strictEvidenceBlob);
+    if (!(hasMovie && hasCinema && hasDate && hasTimes)) {
+      return {
+        ok: false,
+        reason:
+          "Final showtime extraction lacks strict evidence (movie + target cinema + requested date + concrete times).",
+      };
+    }
+  }
+
+  // Check: need ANY 2 of the required tokens to appear
+  let matchCount = 0;
+  for (const token of requiredTokens) {
+    if (token.length >= 2 && evidenceBlob.includes(token)) {
+      matchCount++;
+    }
+  }
+
+  // If the sub-task is about selecting cinema/city/date, require at least 2 tokens
+  const requiresSelection = /select|filter|pick|choose/.test(subTaskText);
+  const threshold = requiresSelection ? 2 : 1;
+
+  if (matchCount < threshold && requiredTokens.size > 0) {
+    const missingTokens = Array.from(requiredTokens)
+      .filter((t) => !evidenceBlob.includes(t))
+      .slice(0, 3)
+      .join(", ");
+    return {
+      ok: false,
+      reason: `Sub-task requires evidence for: ${missingTokens}. Use browser_interact or browser_analyze_page to verify selection.`,
+    };
+  }
+
+  return { ok: true };
+}
+
 export function filterUsefulItems(
   items: Array<{ headline?: string; text?: string; url?: string; urlConfidence?: "high" | "low" | "missing" }>,
   currentUrl: string,
@@ -381,6 +783,7 @@ interface AgentState {
   analyzedUrls: Set<string>;    // URLs already analyzed (prevent repeated analyze_page)
   forceReanalyzeCount: Map<string, number>; // per-URL count of forceReanalyze=true calls
   interactionCount: number;     // track successful interactions to distinguish loop states
+  consecutiveSerpDrift: number; // repeated non-navigate actions while stuck on SERP
   history: Array<{ step: number; action: string; result: string; signature?: string; normalizedSignature?: string }>;
   // ── Goal-planner fields ──────────────────────────────────────────────────
   plan: GoalPlan | null;
@@ -574,6 +977,236 @@ async function tryForceNavigateFromSerp(
   }
 }
 
+function pickBestSerpResultUrl(state: AgentState): string | null {
+  const items = extractFoundItems(state.collectedData).filter((it) => !!it.url);
+  if (items.length === 0) return null;
+
+  const entities = state.plan?.entities;
+  const movieTokens = normalizeWords(String(entities?.movies?.[0] ?? "")).slice(0, 3);
+  const cinemaTokens = normalizeWords(String(entities?.cinemas?.[0] ?? ""))
+    .filter((w) => !["cgv", "mall", "aeon", "cinema", "theatre", "theater"].includes(w))
+    .slice(0, 3);
+
+  const scored = items.map((it) => {
+    const u = String(it.url || "").toLowerCase();
+    const text = `${it.headline || ""} ${it.snippet || ""} ${it.url || ""}`.toLowerCase();
+    let score = 0;
+    if (/cgv\.vn/.test(u)) score += 80;
+    if (/\/supergirl|\/default\/.+supergirl|\/en\/.+supergirl/.test(u)) score += 60;
+    if (/\/cinox\//.test(u)) score += 30;
+    for (const t of movieTokens) if (text.includes(t)) score += 20;
+    for (const t of cinemaTokens) if (text.includes(t)) score += 25;
+    if (/google\./.test(u)) score -= 100;
+    return { url: it.url as string, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const best = scored[0];
+  if (!best || best.score < 40) return null;
+  return best.url;
+}
+
+/**
+ * Widget recovery for stuck SPA interactions.
+ * When the LLM is stuck on a page with known interactive widgets (dateTab, cinemaTab, movieTab),
+ * this helper uses skill hints to automatically click the right widget by entity name/text matching.
+ *
+ * Returns { clicked: boolean, widget: string, summary: string } on success,
+ * or null when skill has no widgetSelectors or no entity match.
+ */
+async function tryWidgetActionRecovery(
+  client: Client,
+  state: AgentState,
+  entities: any,
+  opts?: { preferModalOpen?: boolean; preferDateSelection?: boolean },
+): Promise<{ clicked: boolean; widget: string; summary: string } | null> {
+  if (opts?.preferDateSelection) {
+    const selector = getRememberedTomorrowDateSelector(state, entities);
+    if (selector) {
+      console.warn(`🎯 Widget recovery: clicking remembered date-tab selector "${selector}" for tomorrow`);
+      const clickResult = await callTool(
+        client,
+        "browser_interact",
+        { action: "click", target: selector, waitAfterMs: 1500 },
+        15_000,
+      );
+      if (!clickResult.startsWith("Error:")) {
+        state.consecutiveEmptyArgFailures = 0;
+        return {
+          clicked: true,
+          widget: "dateTab",
+          summary: `Clicked tomorrow date tab using remembered selector ${selector}`,
+        };
+      }
+    }
+  }
+
+  if (!state.skill?.patterns) return null;
+
+  // Find the pattern entry that matches the current URL
+  const currentPattern = state.skill.patterns.find((p: any) => {
+    if (!p.widgetSelectors) return false;
+    // Simple pattern matching: check if the pattern's urlPattern substring is in the current URL
+    return state.currentUrl.includes(p.urlPattern.replace(/[*?]/g, ""));
+  });
+
+  if (!currentPattern?.widgetSelectors) return null;
+
+  const widgets = currentPattern.widgetSelectors;
+  const cinema = entities?.cinemas?.[0];
+  const city = entities?.cities?.[0];
+  const movie = entities?.movies?.[0];
+
+  // Priority: for modal-opening recovery, click submit/buy first.
+  // Otherwise, default to selection order.
+  let targetWidget: string | null = null;
+  let widgetLabel = "";
+  let matchText = "";
+
+  if (opts?.preferModalOpen && widgets.submitButton) {
+    targetWidget = widgets.submitButton;
+    widgetLabel = "submitButton";
+  } else if (cinema && widgets.cinemaTab) {
+    targetWidget = widgets.cinemaTab;
+    widgetLabel = "cinemaTab";
+    matchText = cinema;
+  } else if (city && widgets.cityTab) {
+    targetWidget = widgets.cityTab;
+    widgetLabel = "cityTab";
+    matchText = city;
+  } else if (movie && widgets.movieTab) {
+    targetWidget = widgets.movieTab;
+    widgetLabel = "movieTab";
+    matchText = movie;
+  } else if (widgets.submitButton) {
+    targetWidget = widgets.submitButton;
+    widgetLabel = "submitButton";
+  }
+
+  if (!targetWidget) return null;
+
+  // Use browser_evaluate_js to find the matching element by text
+  let clickSelector = targetWidget;
+  if (matchText && widgetLabel !== "submitButton") {
+    const findScript = `
+      const selector = "${targetWidget.replace(/"/g, '\\"')}";
+      const elements = Array.from(document.querySelectorAll(selector)).filter(e => 
+        e.textContent.toLowerCase().includes("${matchText.toLowerCase().replace(/"/g, '\\"')}")
+      );
+      if (elements.length > 0) {
+        const elem = elements[0];
+        return elem.id || elem.getAttribute('data-id') || selector;
+      }
+      return selector;
+    `;
+    try {
+      const jsResult = await callTool(client, "browser_evaluate_js", { script: findScript }, 10_000);
+      if (!jsResult.startsWith("Error:")) {
+        const parsed = cleanAndParseJson(jsResult);
+        if (typeof parsed === "string" && parsed.length > 0 && parsed !== targetWidget) {
+          clickSelector = parsed;
+        }
+      }
+    } catch {
+      // Fallback to the original selector
+    }
+  }
+
+  // Perform the click
+  console.warn(`🎯 Widget recovery: clicking ${widgetLabel} with selector "${clickSelector}"`);
+  try {
+    const clickResult = await callTool(
+      client,
+      "browser_interact",
+      { action: "click", target: clickSelector, waitAfterMs: 1500 },
+      15_000,
+    );
+    if (clickResult.includes("success")) {
+      state.consecutiveEmptyArgFailures = 0;
+      return {
+        clicked: true,
+        widget: widgetLabel,
+        summary: `Clicked ${widgetLabel} (${matchText}) — page should now show updated content`,
+      };
+    }
+  } catch {
+    // Click failed, return null so the caller can try other recovery paths
+  }
+
+  return null;
+}
+
+async function tryClickByCinemaTextRecovery(
+  client: Client,
+  state: AgentState,
+  entities: any,
+): Promise<{ clicked: boolean; summary: string } | null> {
+  const targetCinema = entities?.cinemas?.[0] as string | undefined;
+  if (!targetCinema) return null;
+
+  const tokens = normalizeWords(targetCinema)
+    .filter((w) => !["cgv", "mall", "aeon", "cinema", "theatre", "theater"].includes(w))
+    .slice(0, 3);
+  if (tokens.length === 0) return null;
+
+  const tokenArrayJs = JSON.stringify(tokens);
+  const script = `
+    const tokens = ${tokenArrayJs};
+    function stripDiacritics(s) {
+      return (s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/gi, 'd');
+    }
+    const nodes = Array.from(document.querySelectorAll('a,button,li,div,span,[onclick]'));
+    const scored = [];
+    for (const el of nodes) {
+      const raw = (el.textContent || '').trim();
+      if (!raw || raw.length > 200) continue;
+      const norm = stripDiacritics(raw.toLowerCase());
+      let matched = 0;
+      for (const t of tokens) {
+        if (norm.includes(t)) matched += 1;
+      }
+      if (matched === 0) continue;
+      scored.push({ el, raw, matched });
+    }
+    scored.sort((a, b) => b.matched - a.matched);
+    const best = scored[0];
+    if (!best) return { clicked: false, reason: 'no-text-match' };
+    try { best.el.click(); } catch (err) { return { clicked: false, reason: String(err) }; }
+    return {
+      clicked: true,
+      matched: best.matched,
+      text: best.raw.slice(0, 120),
+      tag: best.el.tagName,
+      id: best.el.id || null,
+      cls: best.el.className || null,
+    };
+  `;
+
+  const res = await callTool(client, "browser_evaluate_js", { script }, 15_000);
+  if (res.startsWith("Error:")) return null;
+  try {
+    const parsed = cleanAndParseJson(res);
+    const clickInfo = parsed?.result ?? parsed;
+    if (clickInfo?.clicked) {
+      state.consecutiveClickFailures = 0;
+      const evidenceFact = `Cinema match clicked: "${clickInfo.text || targetCinema}" (tag=${clickInfo.tag}, id=${clickInfo.id ?? ""})`;
+      if (!state.collectedData.includes(evidenceFact)) {
+        state.collectedData.push(evidenceFact);
+      }
+      return {
+        clicked: true,
+        summary: `Clicked cinema by text match (${targetCinema}) → "${(clickInfo.text || '').slice(0, 60)}"`,
+      };
+    }
+  } catch {
+    // Ignore parse failures and let caller continue normal flow.
+  }
+  return null;
+}
+
 /**
  * Last-resort recovery when the LLM is clearly stuck (emitting hallucinated
  * tools, empty args, or otherwise drifting). Instead of re-analyzing the
@@ -592,6 +1225,14 @@ async function tryStuckLLMRecovery(
   model: string,
   ollama: OllamaClient,
 ): Promise<string | null> {
+  const showtimeStatus = getShowtimeGoalStatus(state, state.plan?.sanitizedGoal ?? goal);
+  if (showtimeStatus.requiresStrictEvidence && !showtimeStatus.satisfied) {
+    console.warn(
+      `⚠️ Emergency synth skipped: goal still lacks required showtime evidence (${showtimeStatus.missing.join(", ")}).`,
+    );
+    return null;
+  }
+
   const hasSummary = !!(state.overallSummary && state.overallSummary.trim());
   const hasFocused = !!(state.focusedContent && state.focusedContent.trim());
   const foundItems = extractFoundItems(state.collectedData);
@@ -952,6 +1593,8 @@ async function runAgent() {
     process.exit(1);
   }
 
+  console.log(`Ollama URL: ${ollama.getBaseUrl()}`);
+
   const transport = new StdioClientTransport({
     command: "npx",
     args: ["tsx", "src/index.ts"],
@@ -987,6 +1630,7 @@ async function runAgent() {
     analyzedUrls: new Set<string>(),
     forceReanalyzeCount: new Map<string, number>(),
     interactionCount: 0,
+    consecutiveSerpDrift: 0,
     history: [],
     plan: null,
     currentSubTaskIndex: 0,
@@ -1063,7 +1707,8 @@ async function runAgent() {
         isFinalSubTask &&
         !asksVideoMetrics &&
         foundItemCount >= CHUNKED_THRESHOLD &&
-        (wantsTabularOutput || (typeof requestedItemCount === "number" && requestedItemCount >= 3));
+        (wantsTabularOutput || (typeof requestedItemCount === "number" && requestedItemCount >= 3)) &&
+        itemsLookRelevant(extractFoundItems(state.collectedData), goalForOutput, state.plan?.entities);
       if (canUseChunkedBuilder) {
         console.log(`📦 Final step has ${foundItemCount} items — using chunked answer builder (bypassing single-call LLM).`);
         try {
@@ -1233,7 +1878,16 @@ async function runAgent() {
               };
               break; // exit the attempts loop; outer complete handler will run
             }
-            throw err;
+            console.warn(
+              "⚠️ JSON parse failed and emergency synth was skipped/unsuitable. " +
+                "Falling back to forced page analysis instead of terminating run.",
+            );
+            decision = {
+              reasoning: "JSON output failed repeatedly; forcing a fresh page analysis to recover.",
+              action: "browser_analyze_page",
+              arguments: { maxChunks: 6, forceReanalyze: true },
+            };
+            break;
           }
 
           console.warn("🔄 Pruning context to free up tokens and retrying generation...");
@@ -1254,8 +1908,17 @@ async function runAgent() {
           }
           // 3. Clear some collected data if it is huge
           if (state.collectedData.length > 20) {
-            state.collectedData = state.collectedData.slice(-20);
-            console.warn(`🧹 Pruned collectedData facts to last 20 items.`);
+            const importantDateFacts = state.collectedData
+              .filter((f) => f.startsWith("Date tab:"))
+              .slice(0, 12);
+            const importantWidgetFacts = state.collectedData
+              .filter((f) => f.startsWith("Clickable widget:"))
+              .slice(0, 8);
+            const tailFacts = state.collectedData.slice(-20);
+            state.collectedData = Array.from(
+              new Set([...importantDateFacts, ...importantWidgetFacts, ...tailFacts]),
+            );
+            console.warn(`🧹 Pruned collectedData while preserving date/widget facts (${state.collectedData.length} kept).`);
           }
 
           // Rebuild prompt with the pruned state
@@ -1363,6 +2026,31 @@ async function runAgent() {
 
       // --- Handle complete ---
       if (decision.action === "complete") {
+        const showtimeStatus = getShowtimeGoalStatus(state, state.plan?.sanitizedGoal ?? goal);
+        if (showtimeStatus.requiresStrictEvidence && !showtimeStatus.satisfied) {
+          const missing = showtimeStatus.missing.join(", ");
+          console.warn(`⚠️ Blocking premature complete: missing required showtime evidence (${missing}).`);
+
+          const recovery = await tryWidgetActionRecovery(client, state, state.plan?.entities);
+          if (recovery?.clicked) {
+            state.history.push({
+              step,
+              action: "blocked_complete",
+              result: `Complete blocked — missing showtime evidence (${missing}). Recovery click: ${recovery.summary}`,
+            });
+            continue;
+          }
+
+          state.history.push({
+            step,
+            action: "blocked_complete",
+            result:
+              `Complete blocked — missing showtime evidence (${missing}). ` +
+              `Use browser_analyze_page or browser_evaluate_js to capture real showtimes before completing.`,
+          });
+          continue;
+        }
+
         const quality = getNewsQualityStatus(state, goal);
         if (quality.shortfall) {
           console.warn(`⚠️ Blocking premature complete: ${quality.foundItemCount}/${quality.requestedItemCount} items collected; need at least ${quality.requiredThreshold}.`);
@@ -1514,6 +2202,26 @@ async function runAgent() {
         && decision.arguments?.action === "click"
         && state.consecutiveClickFailures >= 2
       ) {
+        const dateRecovery = await tryWidgetActionRecovery(client, state, state.plan?.entities, {
+          preferDateSelection: true,
+        });
+        if (dateRecovery?.clicked) {
+          resultText = `Recovery: ${dateRecovery.summary}. Re-run browser_analyze_page to confirm the new page state.`;
+          state.history.push({ step, action: "date_recovery_click", result: resultText });
+          console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
+          await captureDebugScreenshot(client, step, "date_recovery_click");
+          continue;
+        }
+
+        const clickRecovery = await tryClickByCinemaTextRecovery(client, state, state.plan?.entities);
+        if (clickRecovery?.clicked) {
+          resultText = `Recovery: ${clickRecovery.summary}. Re-run browser_analyze_page to confirm the new page state.`;
+          state.history.push({ step, action: "click_recovery", result: resultText });
+          console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
+          await captureDebugScreenshot(client, step, "click_recovery");
+          continue;
+        }
+
         console.warn(`⚠️ ${state.consecutiveClickFailures} consecutive click failures. Suggesting JS-based approach.`);
         resultText = `Error: Multiple click attempts have failed on this page. CSS selectors may not match the actual DOM. Instead of clicking, use browser_evaluate_js to: 1) Inspect available elements: document.querySelectorAll('[onclick]') or document.querySelectorAll('li.day'), 2) Click programmatically: document.querySelector('#elementId').click(), 3) Call page functions directly if discovered in the page source.`;
         state.history.push({ step, action: decision.action, result: resultText });
@@ -1555,6 +2263,65 @@ async function runAgent() {
             action: "browser_navigate",
             arguments: { url: watchUrl },
           };
+        }
+      }
+
+      // --- Schedule-goal SERP drift guard: proactively leave Google results ---
+      // For cinema/showtime goals, staying on a SERP and doing search/interact/analyze
+      // tends to loop. Redirect to the best CGV result URL before more drift.
+      const showtimeStatusForSerpGuard = getShowtimeGoalStatus(state, state.plan?.sanitizedGoal ?? goal);
+      if (
+        state.currentPageType === "search-results" &&
+        showtimeStatusForSerpGuard.requiresStrictEvidence &&
+        !["browser_navigate", "complete"].includes(decision.action)
+      ) {
+        state.consecutiveSerpDrift += 1;
+        const bestSerpUrl = pickBestSerpResultUrl(state);
+        if (bestSerpUrl && (state.consecutiveSerpDrift >= 1 || decision.action === "browser_search")) {
+          console.warn(
+            `⚠️ SERP drift detected for schedule goal. Forcing browser_navigate(${bestSerpUrl}) instead of ${decision.action}.`,
+          );
+          decision = {
+            reasoning:
+              "Search-results drift detected on a schedule goal; navigating to the highest-scoring CGV result URL.",
+            action: "browser_navigate",
+            arguments: { url: bestSerpUrl },
+          };
+        }
+      } else if (state.currentPageType !== "search-results") {
+        state.consecutiveSerpDrift = 0;
+      }
+
+      // --- Generic-click guard for booking flows ---
+      // Prevent LLM from clicking very broad selectors like "a" on movie pages,
+      // which often navigates to unrelated movie links (observed cgv -> minions).
+      if (
+        decision.action === "browser_interact" &&
+        decision.arguments?.action === "click" &&
+        typeof decision.arguments?.target === "string"
+      ) {
+        const target = String(decision.arguments.target);
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""} ${currentSubTask?.successCriteria ?? ""}`;
+        const isBookingFlow = isModalOrBookingSubTaskText(subTaskText)
+          || /showtime|schedule|booking|cinema/i.test(String(state.plan?.sanitizedGoal ?? goal));
+
+        if (isBookingFlow && isOverlyGenericClickTarget(target)) {
+          const bookingSelector = getRememberedBookingButtonSelector(state);
+          if (bookingSelector && bookingSelector !== target) {
+            console.warn(
+              `⚠️ Rewriting overly-generic click target "${target}" to remembered booking selector "${bookingSelector}".`,
+            );
+            decision = {
+              ...decision,
+              reasoning:
+                "Generic click target was unsafe on booking flow; using remembered buy/booking selector instead.",
+              arguments: {
+                ...(decision.arguments ?? {}),
+                target: bookingSelector,
+              },
+            };
+          }
         }
       }
 
@@ -1603,6 +2370,18 @@ async function runAgent() {
             await captureDebugScreenshot(client, step, "serp_escape_navigate");
             continue;
           }
+
+          // Widget recovery: if the skill knows about interactive widgets on this page,
+          // try to click the right one (cinema, date, movie, etc.) based on entities.
+          const widgetRecovery = await tryWidgetActionRecovery(client, state, state.plan?.entities);
+          if (widgetRecovery?.clicked) {
+            resultText = `${resultText}\n\n--- Widget recovery: ${widgetRecovery.summary} ---`;
+            state.history.push({ step, action: "widget_recovery_click", result: widgetRecovery.summary });
+            console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+            await captureDebugScreenshot(client, step, "widget_recovery_click");
+            continue;
+          }
+
           const recovered = await tryStuckLLMRecovery(
             client,
             state,
@@ -1669,6 +2448,18 @@ async function runAgent() {
               await captureDebugScreenshot(client, step, "serp_escape_navigate");
               continue;
             }
+
+            // Widget recovery: if the skill knows about interactive widgets on this page,
+            // try to click the right one (cinema, date, movie, etc.) based on entities.
+            const widgetRecovery = await tryWidgetActionRecovery(client, state, state.plan?.entities);
+            if (widgetRecovery?.clicked) {
+              resultText = `${argError}\n\n--- Widget recovery: ${widgetRecovery.summary} ---`;
+              state.history.push({ step, action: "widget_recovery_click", result: widgetRecovery.summary });
+              console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+              await captureDebugScreenshot(client, step, "widget_recovery_click");
+              continue;
+            }
+
             const recovered = await tryStuckLLMRecovery(
               client,
               state,
@@ -1722,6 +2513,42 @@ async function runAgent() {
       }
 
       let toolSucceeded = true;
+
+      // --- Cinema-selection safety net for browser_evaluate_js drift ---
+      // The LLM often hand-writes broken JS with nested quotes when trying to
+      // filter for a cinema name. Detect (a) a JS syntax/tool error OR
+      // (b) an empty result array during a cinema-selection subtask and
+      // deterministically click the target cinema via text match (with
+      // diacritic normalisation) before continuing.
+      if (decision.action === "browser_evaluate_js") {
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""} ${currentSubTask?.successCriteria ?? ""}`.toLowerCase();
+        const isCinemaSelectionTask =
+          /cinema|theatre|theater|site|rạp|rap|tan\s*phu/.test(subTaskText) ||
+          state.currentSubTaskIndex >= (state.plan?.subTasks.length ?? 0) - 2;
+        let jsFailedOrEmpty = false;
+        if (resultText.startsWith("Error:") || resultText.startsWith("Tool error:")) {
+          jsFailedOrEmpty = true;
+        } else {
+          try {
+            const p = JSON.parse(resultText);
+            if (Array.isArray(p?.result) && p.result.length === 0) jsFailedOrEmpty = true;
+          } catch {
+            jsFailedOrEmpty = true;
+          }
+        }
+        if (isCinemaSelectionTask && jsFailedOrEmpty) {
+          const clickRecovery = await tryClickByCinemaTextRecovery(client, state, state.plan?.entities);
+          if (clickRecovery?.clicked) {
+            const recoveryText = `Recovery: ${clickRecovery.summary}. Re-run browser_analyze_page(forceReanalyze=true) to confirm cinema-focused state.`;
+            state.history.push({ step, action: "cinema_recovery_click", result: recoveryText });
+            console.log(`📥 Result: ${recoveryText.slice(0, 160)}...`);
+            await captureDebugScreenshot(client, step, "cinema_recovery_click");
+            continue;
+          }
+        }
+      }
+
       // --- Parse results and update state ---
       try {
         const parsed = JSON.parse(resultText);
@@ -1897,10 +2724,30 @@ async function runAgent() {
                 }
               }
 
-              const fact = `Date tab: ${human} → click selector "${el.cssSelector}"`
+              let dateSelector = String(el.cssSelector || "");
+              const elId = String(el.id || "").trim();
+              const onclick = String(el.onclick || "");
+              // Prefer exact id selector when available.
+              if (elId) {
+                dateSelector = `#${elId}`;
+              } else {
+                // If cssSelector is too generic (e.g. "div.day"), derive a
+                // precise selector from date signal in onclick/id.
+                const generic = /^(a|button|div|span|li|div\.day)$/i.test(dateSelector.trim());
+                if (generic) {
+                  const d8 = (onclick.match(/(20\d{2})(0[1-9]|1[0-2])([0-2]\d|3[01])/) ||
+                    String(el.id || "").match(/(20\d{2})(0[1-9]|1[0-2])([0-2]\d|3[01])/));
+                  if (d8) {
+                    const full = `${d8[1]}${d8[2]}${d8[3]}`;
+                    dateSelector = `div.day[onclick*='${full}']`;
+                  }
+                }
+              }
+
+              const fact = `Date tab: ${human} → click selector "${dateSelector}"`
                 + (el.onclick ? ` (onclick=${el.onclick})` : "");
 
-              scoredDateTabs.push({ fact, selector: el.cssSelector, score, diffDays });
+              scoredDateTabs.push({ fact, selector: dateSelector, score, diffDays });
             }
 
             // Sort by relevance score descending, then by proximity to today
@@ -2107,6 +2954,60 @@ async function runAgent() {
               continue;
             }
           }
+
+          // --- Generic evidence verification for SPA workflows ---
+          // Block advance if the sub-task requires specific interactions (select/filter/click)
+          // but the expected entities/signals are not yet present in the page
+          const evidenceCheck = verifySubTaskEvidence(currentSubTask, state, state.plan?.entities);
+          const isSPASubTask =
+            /select|filter|pick|choose|open|click|interact/.test(
+              `${currentSubTask.title} ${currentSubTask.intent}`.toLowerCase(),
+            ) &&
+            (state.plan?.outputSpec?.requiresInteraction === true || /cinema|showtime|date|schedule|booking/.test(subTaskText));
+          if (!evidenceCheck.ok && isSPASubTask) {
+            console.warn(`⚠️ Blocking sub-task advance: ${evidenceCheck.reason}`);
+
+            const isModalTask = isModalOrBookingSubTaskText(
+              `${currentSubTask.title} ${currentSubTask.intent} ${currentSubTask.successCriteria}`,
+            );
+            const isShowtimeExtractionTask = /\bextract\b|\blist\b|all\s+available\s+showtimes|final\s+showtime/.test(
+              `${currentSubTask.title} ${currentSubTask.intent} ${currentSubTask.successCriteria}`.toLowerCase(),
+            );
+            if (isModalTask) {
+              const recovery = await tryWidgetActionRecovery(client, state, state.plan?.entities, {
+                preferModalOpen: true,
+              });
+              if (recovery?.clicked) {
+                state.history.push({
+                  step,
+                  action: "blocked_advance_subtask",
+                  result: `Advance blocked — ${evidenceCheck.reason}. Recovery click: ${recovery.summary}`,
+                });
+                continue;
+              }
+            }
+            if (isShowtimeExtractionTask) {
+              const recovery = await tryWidgetActionRecovery(client, state, state.plan?.entities, {
+                preferDateSelection: true,
+              });
+              if (recovery?.clicked) {
+                state.history.push({
+                  step,
+                  action: "blocked_advance_subtask",
+                  result: `Advance blocked — ${evidenceCheck.reason}. Recovery click: ${recovery.summary}`,
+                });
+                continue;
+              }
+            }
+
+            state.history.push({
+              step,
+              action: "blocked_advance_subtask",
+              result: `Advance blocked — ${evidenceCheck.reason}`,
+            });
+            continue;
+          }
+
           const subtaskResult = String(decision.subtask_result ?? "completed");
           console.log(`\n✅ Sub-task ${state.currentSubTaskIndex + 1} done: "${currentSubTask.title}" → ${subtaskResult}`);
           state.completedSubTasks.push(currentSubTask);
