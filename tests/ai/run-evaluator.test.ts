@@ -205,4 +205,59 @@ describe("evaluateRunHeuristic", () => {
     expect(report.score).toBeLessThan(0.8);
     expect(report.itemCount).toBe(2);
   });
+
+  it("should flag generic section meta-descriptions as junk for news goals", () => {
+    const answer = `1. **World Cup 2026 Schedule, Standings, and Predictions**
+   This section provides information regarding the schedule, league standings, and predictions for the World Cup tournament.
+   Source: https://vnexpress.net/the-thao/world-cup-2026
+2. **Vietnam Beats Indonesia 3-1 in World Cup Qualifier**
+   Vietnam secured a crucial win with goals from Nguyen Quang Hai.
+   Source: https://vnexpress.net/viet-nam-thang-indo-1234567.html`;
+
+    const report = evaluateRunHeuristic({
+      answer,
+      goal: "Summarize 2 news articles about world cup",
+      expectedItemCount: 2,
+      currentUrl: "https://vnexpress.net/",
+    });
+
+    expect(report.junkItems.length).toBe(1);
+    expect(report.junkItems[0].text).toContain("This section provides");
+  });
+
+  it("should flag sponsored/ad content as junk", () => {
+    const answer = `1. **Great Product Deal**
+   This is a sponsored content piece about the latest brand partnership.
+   Source: https://example.com/sponsored-content-12345.html
+2. **Real News Article**
+   The president announced new economic policies today.
+   Source: https://example.com/news/president-policies-12345.html`;
+
+    const report = evaluateRunHeuristic({
+      answer,
+      goal: "Summarize 2 news articles",
+      expectedItemCount: 2,
+      currentUrl: "https://example.com/",
+    });
+
+    expect(report.junkItems.length).toBe(1);
+    expect(report.junkItems[0].text).toContain("sponsored");
+  });
+
+  it("should NOT flag genuine articles that mention 'information about'", () => {
+    const answer = `1. **FBI Releases New Information About Suspect**
+   The FBI said new information about the suspect was released to help the public. Officials confirmed the manhunt is ongoing.
+   Source: https://example.com/fbi-suspect-info-12345.html`;
+
+    const report = evaluateRunHeuristic({
+      answer,
+      goal: "Summarize 1 news article",
+      expectedItemCount: 1,
+      currentUrl: "https://example.com/",
+    });
+
+    // "information about" appears in genuine reporting context (with "said"),
+    // so it should NOT be flagged as junk
+    expect(report.junkItems.length).toBe(0);
+  });
 });

@@ -11,7 +11,7 @@ import TurndownService from "turndown";
 import { ANALYSIS_CHUNK_CHARS, estimateTokens } from "../utils/tokenizer.js";
 import type { OllamaClient } from "./ollama-client.js";
 import type { UrlConfidence } from "./run-evaluator.js";
-import { getUrlConfidence } from "./run-evaluator.js";
+import { getUrlConfidence, isLikelyArticleUrl } from "./run-evaluator.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 
@@ -494,6 +494,14 @@ export function extractStructuredItems(
         }
         if (resolvedHrefs.length >= 6) break;
       }
+
+      // Sort resolvedHrefs so that high-confidence article URLs come first
+      resolvedHrefs.sort((a, b) => {
+        const aConf = isLikelyArticleUrl(a) ? 1 : 0;
+        const bConf = isLikelyArticleUrl(b) ? 1 : 0;
+        return bConf - aConf;
+      });
+
       const url = resolvedHrefs[0];
       const extraLinks = url ? resolvedHrefs.slice(1, 6) : resolvedHrefs.slice(0, 5);
 

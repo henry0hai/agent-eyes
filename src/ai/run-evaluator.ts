@@ -101,6 +101,25 @@ function isLikelyJunkNewsItem(item: ParsedAnswerItem, isNewsGoal: boolean): bool
   if (u.includes("help.") || u.includes("/help/")) return true;
   if (u.includes("/support/")) return true;
   if (!item.url && isNewsGoal) return true;
+
+  // Generic section/category meta-description phrases in the item text.
+  // These indicate the item is describing what a page section *is about*
+  // rather than reporting actual news facts.
+  if (isNewsGoal) {
+    if (/\bthis\s+(?:section|page|category|area|hub)\s+(?:provides?|contains?|covers?|includes?|offers?|features?|presents?|shows?)/i.test(t)) return true;
+    if (/\b(?:information|info)\s+(?:regarding|about|on|related\s+to)\b/i.test(t)
+      && !/\b(?:said|told|reported|revealed|announced|confirmed|denied|warned)\b/i.test(t)) return true;
+    if (/\bstay\s+(?:updated|informed|tuned)\b/i.test(t)) return true;
+    if (/\b(?:browse|explore|discover)\s+(?:more|all|our|the)\b/i.test(t)) return true;
+  }
+
+  // Ad / promotional content markers
+  if (/\bsponsored\b/i.test(t)) return true;
+  if (/\badvertis(?:ement|ing)\b/i.test(t)) return true;
+  if (/\bpromoted?\s+(?:content|post|article)\b/i.test(t)) return true;
+  if (/\bquảng\s*cáo\b/i.test(t)) return true;
+  if (/\btài\s*trợ\b/i.test(t)) return true;
+
   return false;
 }
 
@@ -127,6 +146,12 @@ export function isLikelyArticleUrl(url: string, domain?: string, articleUrlPatte
     const u = new URL(url);
     const path = u.pathname;
     const hostname = u.hostname;
+    const segments = path.split("/").filter(Boolean);
+
+    // Bare domains/subdomains (homepage/landing pages) are never articles
+    if (segments.length === 0) {
+      return false;
+    }
 
     // Reject common hub/section subdomains and paths
     if (/^(podcast|newsletter|video|photos?|gallery|stream)\./i.test(hostname)) {
@@ -164,10 +189,13 @@ export function isLikelyArticleUrl(url: string, domain?: string, articleUrlPatte
       return true;
     }
 
-    // Reject single-segment hub paths (like /spotlight, /infographics, /video, /photo, /thoi-tiet)
-    const segments = path.split("/").filter(Boolean);
-    if (segments.length === 1 && /^[a-z\-]{1,20}$/i.test(segments[0])) {
-      return false;
+    // Reject single-segment hub/category paths (like /spotlight, /infographics, /video, /photo, /thoi-tiet, /related-1)
+    if (segments.length === 1 && /^[a-z0-9\-]{1,30}$/i.test(segments[0])) {
+      const hasLongId = /\d{5,}/.test(segments[0]);
+      const isHtmlWithId = /\.html?$/i.test(segments[0]) && /\d/.test(segments[0]);
+      if (!hasLongId && !isHtmlWithId) {
+        return false;
+      }
     }
 
     // Reject short .htm/.html files without numeric IDs (hub pages)

@@ -235,16 +235,16 @@ describe("agent-evidence — cgv showtime matching and log filtering", () => {
         dateRange: "today",
         otherTargets: [],
       },
-      outputSpec: { format: "paragraph" },
+      outputSpec: { format: "summary" } as any,
       subTasks: [],
-    };
+    } as any;
 
     // If collectedData only contains the movie name and a raw time without a ticket booking URL, it should fail.
     state.collectedData = [
       "Clickable widget: selector=\"#cgv_site_012\" text=\"CGV Aeon Tân Phú\"",
       "Found: Minions & Monsters showing at 16:20",
     ];
-    let status = getShowtimeGoalStatus(state, state.plan.sanitizedGoal);
+    let status = getShowtimeGoalStatus(state, state.plan!.sanitizedGoal);
     expect(status.satisfied).toBe(false);
     expect(status.missing).toContain("showtimes");
 
@@ -257,7 +257,7 @@ describe("agent-evidence — cgv showtime matching and log filtering", () => {
     state.collectedData.push(
       `Found: 16:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551750/dy/${compactToday})`
     );
-    status = getShowtimeGoalStatus(state, state.plan.sanitizedGoal);
+    status = getShowtimeGoalStatus(state, state.plan!.sanitizedGoal);
     expect(status.satisfied).toBe(true);
   });
 });

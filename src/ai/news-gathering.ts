@@ -35,6 +35,94 @@ export function isNavLikeHeadline(headline: string): boolean {
   return NAV_BOILERPLATE_PATTERNS.some((re) => re.test(trimmed));
 }
 
+// ---------------------------------------------------------------------------
+// Generic / noisy content detection
+// ---------------------------------------------------------------------------
+
+/**
+ * Phrases in snippets that indicate a section/category meta-description rather
+ * than an actual news article summary. These are the kind of "about this page"
+ * blurbs that describe what a section *contains* instead of reporting facts.
+ */
+const GENERIC_SNIPPET_PATTERNS = [
+  // English meta-description phrases
+  /\bthis\s+(?:section|page|category|area|hub)\s+(?:provides?|contains?|covers?|includes?|offers?|features?|presents?|shows?)/i,
+  /\b(?:information|info)\s+(?:regarding|about|on|related\s+to)\b/i,
+  /\b(?:latest|recent)\s+(?:updates?|news|articles?|stories?)\s+(?:on|about|regarding|from)\b/i,
+  /\bnews\s+and\s+updates?\s+(?:about|on|regarding|from)\b/i,
+  /\bcovers?\s+(?:topics?|news|stories|events?)\s+(?:such\s+as|including|like|related)\b/i,
+  /\bstay\s+(?:updated|informed|tuned)\b/i,
+  /\b(?:browse|explore|discover)\s+(?:more|all|our|the)\b/i,
+  // Vietnamese meta-description phrases
+  /\bcung\s+cấp\s+(?:thông\s+tin|tin\s+tức|bài\s+viết)/i,
+  /\bcập\s+nhật\s+(?:tin\s+tức|thông\s+tin)\s+(?:về|liên\s+quan)/i,
+  /\btổng\s+hợp\s+(?:tin\s+tức|thông\s+tin|bài\s+viết)/i,
+  /\bchuyên\s+mục\s+(?:về|tin|bài)/i,
+];
+
+/**
+ * Ad / promotional / sponsored content markers.
+ */
+const AD_PROMO_PATTERNS = [
+  /\bsponsored\b/i,
+  /\badvertis(?:ement|ing)\b/i,
+  /\bpromoted?\s+(?:content|post|article)\b/i,
+  /\bpaid\s+(?:content|partnership|post)\b/i,
+  /\bnative\s+ad\b/i,
+  // Vietnamese — \b doesn't work reliably with diacritics, so use
+  // start-of-string / whitespace / end-of-string anchors instead.
+  /(?:^|\s)qu\u1EA3ng\s*c\u00E1o(?:\s|$)/i,
+  /(?:^|\s)t\u00E0i\s*tr\u1EE3(?:\s|$)/i,
+  /(?:^|\s)n\u1ED9i\s+dung\s+(?:t\u00E0i\s+tr\u1EE3|qu\u1EA3ng\s+c\u00E1o|tr\u1EA3\s+ph\u00ED)(?:\s|$)/i,
+];
+
+/**
+ * Headline patterns that look like topic/category labels rather than news.
+ * These are short, comma-separated lists of topics without action verbs.
+ * Example: "World Cup 2026 Schedule, Standings, and Predictions"
+ */
+const CATEGORY_HEADLINE_PATTERNS = [
+  // Comma-separated topic lists ending with "and <topic>" — no verb = not news
+  /^[A-Z][\w\s]+(?:,\s+[A-Z][\w\s]+)+(?:,?\s+and\s+[A-Z][\w\s]+)\.?$/,
+  // Vietnamese equivalent: comma-separated nouns with "và"
+  /^[A-ZÀ-Ỹ][\wÀ-ỹ\s]+(?:,\s+[A-ZÀ-Ỹ][\wÀ-ỹ\s]+)+(?:,?\s+và\s+[A-ZÀ-Ỹ][\wÀ-ỹ\s]+)\.?$/,
+];
+
+/**
+ * Detect items whose content is a generic section/category description, an ad,
+ * or a meta-description rather than actual news content.
+ *
+ * Returns true if the item should be filtered out.
+ */
+export function isGenericSectionDescription(headline: string, snippet: string): boolean {
+  const combined = `${headline} ${snippet}`.trim();
+  if (!combined) return false;
+
+  // Check snippet for generic meta-description phrases
+  if (snippet && GENERIC_SNIPPET_PATTERNS.some((re) => re.test(snippet))) {
+    // Guard: if the snippet also contains reporting verbs (said, told, reported…)
+    // it's likely genuine journalism that happens to use generic-sounding phrases.
+    if (/\b(?:said|told|reported|revealed|announced|confirmed|denied|warned)\b/i.test(snippet)) {
+      // Don't flag — this is likely a real news article
+    } else {
+      return true;
+    }
+  }
+
+  // Check combined text for ad/promo markers
+  if (AD_PROMO_PATTERNS.some((re) => re.test(combined))) {
+    return true;
+  }
+
+  // Check headline for category-label pattern (only if snippet is also generic/short)
+  // A category headline with a substantial snippet might still be a valid article
+  if (snippet.length < 80 && CATEGORY_HEADLINE_PATTERNS.some((re) => re.test(headline.trim()))) {
+    return true;
+  }
+
+  return false;
+}
+
 export function isNewsCollectionGoal(goalText: string): boolean {
   return /news|article|headline|summarize|list/i.test(goalText);
 }
@@ -117,6 +205,10 @@ export function filterUsefulItems(
     if (!headline) return [];
     if (isNavLikeHeadline(headline)) return [];
     if (/couldn['']?t\s+play\s+content|playback\s+error|error\s*\d+/i.test(`${headline} ${bodyText}`)) {
+      return [];
+    }
+    // Drop items with generic section descriptions, ads, or promo content
+    if (isNewsGoal && isGenericSectionDescription(headline, bodyText)) {
       return [];
     }
 
