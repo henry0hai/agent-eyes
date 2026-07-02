@@ -8,6 +8,7 @@ Give AI agents eyes on the web. Agent Eye is an MCP server that wraps Playwright
 - Search, interact, screenshot, content extraction, JS evaluation tools
 - **5-Phase LLM-based DOM extraction** (chunking, reconciliation, consensus voting, caching, field thresholds)
 - **Goal Planner preamble** — sanitizes the user goal, extracts entities, selects a browsing strategy, and decomposes into atomic sub-tasks before the step loop starts
+- **News-gathering hardening** — quality gates block premature completion, URL-confidence filtering prefers real article links, and deterministic recovery (scroll + listing fallback) gathers missing items
 - AI workflow orchestration tool powered by Ollama
 - Session persistence with cookie save/load per profile
 - Domain allowlist/denylist checks
@@ -155,6 +156,20 @@ Step budget scale:
 Input: `goal`, `model`, `allowPreflightSearch`, `replanCount`, `completedSubTaskIds`  
 Output: `GoalPlan` — `sanitizedGoal`, `entities`, `strategy`, `strategyRationale`, `subTasks[]`
 
+## General Agent Hardening (News Workflows)
+
+The example general agent loop (`agents/general-agent-client.ts`) now includes practical safeguards for news-list goals (for example, "summarize 10 news items"):
+
+- **Completeness gate**: blocks `complete`/`advance_subtask` when collected items are below an 80% threshold of requested count.
+- **Smart URL quality filter**: for news goals, extracted items are scored (`high` vs `low` article confidence). If enough high-confidence items exist, low-confidence hub/category URLs are excluded.
+- **Deterministic recovery path**: when shortfall is detected, the agent tries infinite scroll re-analysis first, then navigates to fallback listing URLs from learned skills/fixed paths.
+- **Prompt smart-chunking for focused content**: prompt context prefers semantic section boundaries over blind character slicing, improving downstream synthesis quality.
+- **Post-run scoring**: heuristic evaluator is the default production gate; optional LLM-judge exists for deeper semantic audits.
+
+Important runtime behavior:
+
+- MCP tool timeouts in the general-agent loop are now handled as recoverable tool errors in the shared tool wrapper, so recovery flows do not crash the full session on a single timeout.
+
 ## Session Persistence
 
 Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
@@ -168,9 +183,11 @@ Persistent profiles are stored under AGENT_EYE_PROFILE_ROOT.
 Some websites employ aggressive bot detection (such as CAPTCHAs, Cloudflare walls, or login requirements). To prevent your agent from being blocked:
 
 1. **Warm the session**: Run the warming script to manually open a non-headless browser window:
+
    ```bash
    npm run warm-session
    ```
+
 2. **Solve challenges manually**: Interact with the page (e.g. solve the CAPTCHA, log in, or accept cookies) in the opened browser window. This saves the verified session cookies to your persistent profile.
 3. **Run your agent**: The agent will automatically reuse these saved cookies on subsequent runs to bypass the verification check. Note that cookies and sessions expire over time, so you may need to run `npm run warm-session` again if the agent starts encountering bot blocks.
 
@@ -198,13 +215,13 @@ You can inspect, refresh, or remove learned domain skills using the Skill CLI:
 
 ```bash
 # List all learned domain skills
-npx tsx examples/skill-cli.ts list
+npx tsx agents/skill-cli.ts list
 
 # View the full JSON pattern for a specific domain
-npx tsx examples/skill-cli.ts show vnexpress.net
+npx tsx agents/skill-cli.ts show vnexpress.net
 
 # Delete a skill (forces the agent to re-analyze page structure on next visit)
-npx tsx examples/skill-cli.ts delete vnexpress.net
+npx tsx agents/skill-cli.ts delete vnexpress.net
 ```
 
 Alternatively, you can force the agent to overwrite an existing skill dynamically by calling `browser_analyze_page` with the `"forceReanalyze": true` argument.
@@ -290,7 +307,7 @@ For general browser automation goals, you should drive the browser step-by-step 
 
 ### 1. General Agent Loop Client Script
 
-We provide a production-ready simulation client script in [examples/general-agent-client.ts](examples/general-agent-client.ts) that demonstrates how to:
+We provide a production-ready simulation client script in [agents/general-agent-client.ts](agents/general-agent-client.ts) that demonstrates how to:
 
 - Connect to the `agent-eyes` MCP server over stdio transport.
 - Run the **GoalPlanner preamble** once before the step loop: sanitize the goal, select a strategy, and emit ordered sub-tasks with step budgets.
@@ -304,10 +321,10 @@ You can evaluate the system on any prompt goal using:
 
 ```bash
 # Run with default goal (VNExpress news summary)
-npx tsx examples/general-agent-client.ts
+npx tsx agents/general-agent-client.ts
 
 # Run with a custom prompt
-npx tsx examples/general-agent-client.ts "search what is the best trend in github.com"
+npx tsx agents/general-agent-client.ts "search what is the best trend in github.com"
 ```
 
 ### 3. Capturing Debug Screenshots
@@ -315,7 +332,7 @@ npx tsx examples/general-agent-client.ts "search what is the best trend in githu
 For easier debugging, you can enable step-by-step browser screenshots by appending the `--screenshot` CLI option. This will capture viewports at each step using the `browser_screenshot` tool and write them to a local `debug-screenshots/` directory:
 
 ```bash
-npx tsx examples/general-agent-client.ts "search what is the current stock for VCB (HOSE vn)" --screenshot
+npx tsx agents/general-agent-client.ts "search what is the current stock for VCB (HOSE vn)" --screenshot
 ```
 
 ### 3.1 Example: CNN News Summary (10 items)
@@ -323,7 +340,7 @@ npx tsx examples/general-agent-client.ts "search what is the current stock for V
 Example command:
 
 ```bash
-npx tsx examples/general-agent-client.ts "go to cnn.com and summary for me list 10 of news" --screenshot
+npx tsx agents/general-agent-client.ts "go to cnn.com and summary for me list 10 of news" --screenshot
 ```
 
 Expected behavior:
@@ -355,7 +372,7 @@ Based on the visible content of CNN.com from June 28, 2026, here are 10 news sum
 Example command:
 
 ```bash
-npx tsx examples/general-agent-client.ts "search Golden Official, to see that video has how many like, view and release date" --screenshot
+npx tsx agents/general-agent-client.ts "search Golden Official, to see that video has how many like, view and release date" --screenshot
 ```
 
 Expected behavior:
@@ -383,7 +400,7 @@ Based on the provided YouTube page content for "Golden" Official Lyric Video | K
 Example command:
 
 ```bash
-npx tsx examples/general-agent-client.ts "list me 5 news about AI models from OpenAI and Claude, which one is better, I need some benkmark or even the table for easy compare features" --screenshot
+npx tsx agents/general-agent-client.ts "list me 5 news about AI models from OpenAI and Claude, which one is better, I need some benkmark or even the table for easy compare features" --screenshot
 ```
 
 Expected behavior:
@@ -417,7 +434,7 @@ Summary on which is better:
 Example command:
 
 ```bash
-npx tsx examples/general-agent-client.ts "help me to find information about Alphaus Cloud company" --screenshot
+npx tsx agents/general-agent-client.ts "help me to find information about Alphaus Cloud company" --screenshot
 ```
 
 Expected behavior:
@@ -453,7 +470,7 @@ Core products and services:
 Example command:
 
 ```bash
-npx tsx examples/general-agent-client.ts "find information about Lynk & co 08 in Vietnam? and current price for that car in Ho Chi Minh?" --screenshot
+npx tsx agents/general-agent-client.ts "find information about Lynk & co 08 in Vietnam? and current price for that car in Ho Chi Minh?" --screenshot
 ```
 
 Expected behavior:

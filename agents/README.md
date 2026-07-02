@@ -22,7 +22,7 @@ This directory contains example scripts demonstrating how to use Agent Eyes prog
 npm run dev
 
 # In another terminal
-npm run ts-node examples/youtube-search-client.ts
+npm run ts-node agents/youtube-search-client.ts
 ```
 
 **Output**:
@@ -56,7 +56,7 @@ npm run ts-node examples/youtube-search-client.ts
 **Usage**:
 
 ```bash
-npm run ts-node examples/ai-orchestrate-mcp-client.ts
+npm run ts-node agents/ai-orchestrate-mcp-client.ts
 ```
 
 **Advanced**: Use as template for integrating Agent Eyes into your application:
@@ -86,13 +86,13 @@ const server = spawn('npm', ['run', 'start'], {
 
 ```bash
 # List all learned domain skills
-npx tsx examples/skill-cli.ts list
+npx tsx agents/skill-cli.ts list
 
 # Show the pattern schema for vnexpress.net
-npx tsx examples/skill-cli.ts show vnexpress.net
+npx tsx agents/skill-cli.ts show vnexpress.net
 
 # Force re-learning for a domain by deleting its JSON pattern
-npx tsx examples/skill-cli.ts delete vnexpress.net
+npx tsx agents/skill-cli.ts delete vnexpress.net
 ```
 
 ## Building Your Own Integration
@@ -166,7 +166,7 @@ const result = await orchestrator.run({
 });
 ```
 
-_(Note: Direct import not yet exposed in this version; use stdio approach)_
+Note: Direct import not yet exposed in this version; use stdio approach.
 
 ## Common Patterns
 
@@ -255,7 +255,7 @@ ai_orchestrate_workflow({
 npm run typecheck
 
 # Run example client
-npm run ts-node examples/ai-orchestrate-mcp-client.ts
+npm run ts-node agents/ai-orchestrate-mcp-client.ts
 
 # Or run as test
 npm run test:ai-client-example
@@ -294,8 +294,9 @@ npm run test:ai-client-example
 3. **Optimize performance**
    - Use persistent profiles (`AGENT_EYE_PROFILE_ROOT`)
    - Enable DOM caching (automatic)
-  - Tune Ollama model selection
-  - Keep one shared Ollama context (`OLLAMA_NUM_CTX`) and set `OLLAMA_KEEP_ALIVE=10m`
+
+- Tune Ollama model selection
+- Keep one shared Ollama context (`OLLAMA_NUM_CTX`) and set `OLLAMA_KEEP_ALIVE=10m`
 
 See [AI_ORCHESTRATION_USE_CASES.md](../AI_ORCHESTRATION_USE_CASES.md) for integration patterns and [DEVELOPMENT.md](../DEVELOPMENT.md) for setup.
 

@@ -26,3 +26,27 @@ export {
   type DomFingerprintCache,
   type ConsensusExtractionInput,
 } from "../dom/llm-dom-extractor.js";
+export {
+  evaluateRunHeuristic,
+  evaluateRunLlm,
+  isLikelyArticleUrl,
+  parseNumberedItemsWithUrl,
+  normalizeUrlForDistinctness,
+  type HeuristicEvalReport,
+  type LlmEvalReport,
+  type HeuristicEvalInput,
+  type LlmEvalInput,
+  type ParsedAnswerItem,
+} from "./run-evaluator.js";
+export {
+  appendRunLog,
+  readTodayRunLog,
+  getRunsDir,
+  type RunLogEntry,
+} from "./run-log.js";
+export {
+  validateItemsWithLlm,
+  type ItemValidatorInput,
+  type ItemValidationResult,
+  type ValidableItem,
+} from "./item-validator.js";

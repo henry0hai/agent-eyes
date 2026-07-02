@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SkillManager, type DomainSkill } from "../../src/ai/skill-manager.js";
 import type { PageMap } from "../../src/ai/page-analyzer.js";
+import { SkillManager, type DomainSkill } from "../../src/ai/skill-manager.js";
 
 const tempDirs: string[] = [];
 
@@ -90,5 +90,52 @@ describe("SkillManager", () => {
     expect(loaded?.patterns[0].failureCount).toBe(0);
     expect(loaded?.patterns[0].successCount).toBe(0);
     expect(loaded?.patterns[0].learnedAt).toBeDefined();
+  });
+
+  it("merges _global hard-reject rules into an existing domain skill", () => {
+    const skillsDir = createTempSkillsDir();
+    const manager = new SkillManager(skillsDir);
+
+    const globalSkill: DomainSkill = {
+      domain: "_global",
+      patterns: [],
+      learnedAt: "2026-01-01T00:00:00.000Z",
+      version: 1,
+      successCount: 0,
+      hardRejectNewsUrlPatterns: [
+        "(^|\\.)podcast\\.",
+        "\\/(podcast|video)(\\/|$)",
+      ],
+    };
+    fs.writeFileSync(path.join(skillsDir, "_global.json"), JSON.stringify(globalSkill, null, 2), "utf-8");
+
+    manager.learnFromPageMap(createPageMap("https://example.com/news"), "https://example.com/news");
+    manager.addJunkUrlPattern("example.com", "^https?://example\\.com/spotlight(/|$)");
+
+    const merged = manager.withGlobalConfig("example.com", manager.loadSkill("example.com"));
+    expect(merged).not.toBeNull();
+    expect(merged?.hardRejectNewsUrlPatterns).toContain("(^|\\.)podcast\\.");
+    expect(merged?.junkUrlPatterns).toContain("^https?://example\\.com/spotlight(/|$)");
+  });
+
+  it("provides synthetic runtime skill from _global when domain skill is missing", () => {
+    const skillsDir = createTempSkillsDir();
+    const manager = new SkillManager(skillsDir);
+
+    const globalSkill: DomainSkill = {
+      domain: "_global",
+      patterns: [],
+      learnedAt: "2026-01-01T00:00:00.000Z",
+      version: 1,
+      successCount: 0,
+      hardRejectNewsUrlPatterns: ["\\/(podcast|video)(\\/|$)"],
+    };
+    fs.writeFileSync(path.join(skillsDir, "_global.json"), JSON.stringify(globalSkill, null, 2), "utf-8");
+
+    const merged = manager.withGlobalConfig("unknown.com", manager.loadSkill("unknown.com"));
+    expect(merged).not.toBeNull();
+    expect(merged?.domain).toBe("unknown.com");
+    expect(merged?.patterns).toHaveLength(0);
+    expect(merged?.hardRejectNewsUrlPatterns).toContain("\\/(podcast|video)(\\/|$)");
   });
 });

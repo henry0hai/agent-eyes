@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { extractStructuredItems, extractInteractiveElements } from "../../src/ai/page-analyzer.js";
+import { describe, expect, it } from "vitest";
+import { extractInteractiveElements, extractStructuredItems } from "../../src/ai/page-analyzer.js";
 
 // CNN-like card list — same shape as production HTML
 const CNN_LIKE_HTML = `
@@ -43,11 +43,13 @@ describe("extractStructuredItems", () => {
     // First item: relative href resolved, lazy-load image picked up over spacer
     expect(items[0].headline).toBe("Venezuela earthquake death toll climbs past 1,400");
     expect(items[0].url).toBe("https://www.cnn.com/2026/06/28/world/venezuela-earthquake");
+    expect(items[0].urlConfidence).toBe("high");
     expect(items[0].image).toBe("https://www.cnn.com/cdn/venezuela.jpg");
     expect(items[0].text).toContain("Rescue teams");
 
     // Second item: already-absolute url preserved, srcset picks first url
     expect(items[1].url).toBe("https://www.cnn.com/2026/06/28/politics/biden-speech");
+    expect(items[1].urlConfidence).toBe("high");
     expect(items[1].image).toBe("https://www.cnn.com/cdn/biden-1x.jpg");
 
     // Third item: headline from h3, data-lazy-src used

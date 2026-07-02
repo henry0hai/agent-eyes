@@ -46,6 +46,8 @@ export interface OutputSpec {
   comparisonAxes: string[];
   /** True if the table/list requires per-page feature extraction (e.g. "compare features"). */
   needsDeepDive: boolean;
+  /** True if the goal requires interactive SPA elements (select, filter, book, schedule). */
+  requiresInteraction: boolean;
 }
 
 export type Strategy =
@@ -168,6 +170,7 @@ export function detectComparisonAxes(goal: string): string[] {
 export function heuristicOutputSpec(goal: string): OutputSpec {
   const format = detectFormat(goal);
   const axes = detectComparisonAxes(goal);
+  const requiresInteraction = detectRequiresInteraction(goal);
   return {
     itemCount: detectItemCount(goal),
     format,
@@ -176,7 +179,17 @@ export function heuristicOutputSpec(goal: string): OutputSpec {
       format === "table" &&
       axes.length >= 2 &&
       /features?|benchmarks?|specs?|pricing|performance/i.test(goal),
+    requiresInteraction,
   };
+}
+
+/** Detect if the goal requires interactive SPA elements (scheduling, filtering, booking). */
+export function detectRequiresInteraction(goal: string): boolean {
+  const g = goal.toLowerCase();
+  // Keywords that indicate SPA interactions: showtime/schedule/book/filter/select/pick/choose
+  return /showtime|schedule|booking?|mua\s*v[eê]|book|filter|select|pick|choose|reserve|buys?|session|cinema|theatre|theater/.test(
+    g,
+  );
 }
 
 /** Merge LLM-derived spec with heuristic spec — heuristic wins when LLM omits a field. */
@@ -198,6 +211,10 @@ function mergeOutputSpec(
         : fromHeuristic.comparisonAxes,
     needsDeepDive:
       typeof fromLlm?.needsDeepDive === "boolean" ? fromLlm.needsDeepDive : fromHeuristic.needsDeepDive,
+    requiresInteraction:
+      typeof fromLlm?.requiresInteraction === "boolean"
+        ? fromLlm.requiresInteraction
+        : fromHeuristic.requiresInteraction,
   };
 }
 
@@ -301,8 +318,8 @@ Available strategies:
 - "direct-navigate": for simple goals with a clear URL (news sites, simple lookups)
 
 Rules:
-- If entities.movies has a specific film title AND entities.cinemas has a specific cinema → prefer "movie-first"
-- If entities.cinemas is populated but entities.movies is empty → prefer "location-first"
+- If entities.cinemas has a specific cinema → prefer "location-first" (even if a film title is also mentioned, because cinema location pages are much cleaner and more reliable to navigate than movie-specific booking flow modals)
+- If entities.movies has a specific film title but no cinema is specified → prefer "movie-first"
 - If no clear domain/URL in the goal → use "search-first"
 - Otherwise → "direct-navigate"
 
@@ -334,7 +351,6 @@ Return JSON:
 
 /** Pure-heuristic strategy selection (no LLM needed). */
 export function heuristicStrategy(entities: GoalEntities): Strategy {
-  if (entities.movies.length > 0 && entities.cinemas.length > 0) return "movie-first";
   if (entities.cinemas.length > 0) return "location-first";
   if (entities.movies.length > 0) return "search-first";
   return "direct-navigate";
@@ -381,6 +397,25 @@ OUTPUT-SHAPE RULES (read carefully):
 - outputSpec.format = "table" with needsDeepDive = true means the final answer is a markdown table built from per-page features. The plan MUST include a per-item deep-dive sub-task that visits each candidate URL and extracts feature axes (NOT just a SERP analyze + format). Suggested tools for that sub-task: browser_navigate + browser_extract_section + browser_get_content. Step budget 5-6.
 - outputSpec.format = "table" with needsDeepDive = false means a simple table built from search-result snippets (no per-page visit needed). 3-step plan: search/navigate(3) + analyze(3) + complete(1).
 - outputSpec.format = "list" or "summary" with itemCount set: use the NEWS LISTING SHORTCUT below.
+
+IMPORTANT — MOVIE-FIRST SPA GOALS (movie-first strategy):
+If strategy is "movie-first" and entities has BOTH a movie name AND a cinema name:
+MUST return EXACTLY 5 atomic sub-tasks in this order (adjust IDs to st1-st5):
+  1. Navigate to the main booking/cinema website (budget 2)
+  2. Search for or navigate to the movie page for "${entities.movies[0] ?? "the specified movie"}" (budget 3)
+  3. ${entities.cities.length > 0 ? `Filter/select the city "${entities.cities[0]}" (budget 3)` : "Skip if no city"}
+  4. Open the booking modal or showtime widget (budget 4)
+  5. Select the cinema "${entities.cinemas[0] ?? "the specified cinema"}" and verify date tabs visible (budget 4)
+  6. ${entities.cities.length > 0 ? "(becomes step 6)" : "(becomes step 5)"} Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} and extract showtimes (budget 6)
+
+IMPORTANT — LOCATION-FIRST SPA GOALS (location-first strategy):
+If strategy is "location-first" and entities has a specific cinema:
+MUST return EXACTLY 4 atomic sub-tasks in this order (adjust IDs to st1-st4):
+  1. Navigate to the main cinema / locations index page (budget 2)
+  2. Locate and click/navigate to the dedicated cinema page for "${entities.cinemas[0] ?? "the specified cinema"}" (budget 3)
+  3. Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} on the cinema page (budget 4)
+  4. Find the movie "${entities.movies[0] ?? "the specified movie"}" in the listing and extract its showtimes (budget 6)
+
 
 IMPORTANT — NEWS / LISTING SHORTCUT:
 If the goal is "list N news", "summarize N articles", "top N items", "latest headlines", etc.,
@@ -502,7 +537,9 @@ function fallbackDecomposition(
   if (strategy === "movie-first" && entities.movies.length > 0) {
     const movie = entities.movies[0];
     const cinema = entities.cinemas[0] ?? "";
-    return [
+    const city = entities.cities[0] ?? "";
+
+    const baseTasks: SubTask[] = [
       {
         id: "st1",
         title: "Navigate to site",
@@ -518,37 +555,58 @@ function fallbackDecomposition(
         intent: `Locate the movie page for "${movie}" and navigate to it`,
         successCriteria: `The browser is on the movie detail page for "${movie}"`,
         suggestedTools: ["browser_interact", "browser_navigate", "browser_analyze_page"],
-        stepBudget: 4,
+        stepBudget: 3,
         depends_on: ["st1"],
       },
-      {
-        id: "st3",
-        title: "Open booking / showtime widget",
-        intent: `Click the 'Buy Tickets' or 'Mua vé' button to open the showtime selection modal`,
-        successCriteria: "A cinema/date selection widget is visible in the DOM",
-        suggestedTools: ["browser_interact", "browser_evaluate_js", "browser_get_network_logs"],
-        stepBudget: 4,
-        depends_on: ["st2"],
-      },
-      {
-        id: "st4",
-        title: `Select cinema "${cinema}"`,
-        intent: `Locate and click the cinema "${cinema}" in the widget. Accept name variations (e.g. "CGV Aeon Tân Phú" = "CGV AEON MALL Tan Phu")`,
-        successCriteria: `The cinema "${cinema}" is selected and date tabs are visible`,
-        suggestedTools: ["browser_interact", "browser_evaluate_js"],
-        stepBudget: 4,
-        depends_on: ["st3"],
-      },
-      {
-        id: "st5",
-        title: "Select date and extract showtimes",
-        intent: `Click the date tab for ${entities.dateRange || "next week"} and extract the available showtimes. Use browser_get_network_logs + browser_evaluate_js if data is AJAX-loaded`,
-        successCriteria: "At least one showtime entry (time + hall) has been captured",
-        suggestedTools: ["browser_interact", "browser_evaluate_js", "browser_get_network_logs", "browser_ocr_chunk"],
-        stepBudget: 6,
-        depends_on: ["st4"],
-      },
     ];
+
+    // Insert city-filter step if city is specified
+    if (city) {
+      baseTasks.push({
+        id: "st3",
+        title: `Filter by city "${city}"`,
+        intent: `Select or filter for the city "${city}" using the page's city/location selector`,
+        successCriteria: `The page is filtered to show results for "${city}" only`,
+        suggestedTools: ["browser_interact", "browser_analyze_page"],
+        stepBudget: 3,
+        depends_on: ["st2"],
+      });
+    }
+
+    // Open booking widget
+    baseTasks.push({
+      id: city ? "st4" : "st3",
+      title: "Open booking / showtime widget",
+      intent: `Click the 'Buy Tickets' or 'Mua vé' button to open the showtime selection modal`,
+      successCriteria: "A cinema/date selection widget is visible in the DOM",
+      suggestedTools: ["browser_interact", "browser_evaluate_js", "browser_get_network_logs"],
+      stepBudget: 4,
+      depends_on: [city ? "st3" : "st2"],
+    });
+
+    // Select cinema
+    baseTasks.push({
+      id: city ? "st5" : "st4",
+      title: `Select cinema "${cinema}"`,
+      intent: `Locate and click the cinema "${cinema}" in the widget. Accept name variations (e.g. "CGV Aeon Tân Phú" = "CGV AEON MALL Tan Phu")`,
+      successCriteria: `The cinema "${cinema}" is selected and date tabs are visible`,
+      suggestedTools: ["browser_interact", "browser_evaluate_js"],
+      stepBudget: 4,
+      depends_on: [city ? "st4" : "st3"],
+    });
+
+    // Select date and extract showtimes
+    baseTasks.push({
+      id: city ? "st6" : "st5",
+      title: "Select date and extract showtimes",
+      intent: `Click the date tab for ${entities.dateRange || "next week"} and extract the available showtimes. Use browser_get_network_logs + browser_evaluate_js if data is AJAX-loaded`,
+      successCriteria: "At least one showtime entry (time + hall) has been captured",
+      suggestedTools: ["browser_interact", "browser_evaluate_js", "browser_get_network_logs", "browser_ocr_chunk"],
+      stepBudget: 6,
+      depends_on: [city ? "st5" : "st4"],
+    });
+
+    return baseTasks;
   }
 
   if (strategy === "location-first" && entities.cinemas.length > 0) {
@@ -598,11 +656,161 @@ function fallbackDecomposition(
   ];
 }
 
+/**
+ * Enforce minimum step-budget floors for SPA (Single Page App) workflows.
+ * When strategy is movie-first or outputSpec.requiresInteraction is true,
+ * ensures sub-tasks have adequate budget for widget interactions + state changes.
+ * Also injects a city-filter sub-task if missing but needed.
+ */
+export function enforceSpaBudgetFloors(
+  subTasks: SubTask[],
+  strategy: Strategy,
+  outputSpec: OutputSpec,
+  entities: GoalEntities,
+): SubTask[] {
+  if (strategy !== "movie-first" && !outputSpec.requiresInteraction) {
+    return subTasks; // No enforcement for non-SPA flows
+  }
+
+  // Minimum budgets for movie-first SPA flows: [navigate, search/find, open-widget, select-cinema, select-date/extract]
+  const minBudgets = [2, 3, 3, 4, 5];
+
+  // Apply floors to each sub-task (don't reduce budgets, only increase)
+  const enforced = subTasks.map((st, i) => ({
+    ...st,
+    stepBudget: Math.max(st.stepBudget, minBudgets[i] ?? 3),
+  }));
+
+  // Check if a city-filter step is needed but missing
+  const hasCityFilter = enforced.some(
+    (st) =>
+      st.intent.toLowerCase().includes("city") ||
+      st.intent.toLowerCase().includes("filter") ||
+      st.title.toLowerCase().includes("city"),
+  );
+
+  if (
+    !hasCityFilter &&
+    entities.cities.length > 0 &&
+    strategy === "movie-first" &&
+    enforced.length >= 2
+  ) {
+    // Insert a city-filter step after the movie-find step (typically at index 1 or 2)
+    const insertIndex = Math.min(2, enforced.length - 1); // Insert before the last step
+    const cityFilterStep: SubTask = {
+      id: `st${insertIndex + 1}`,
+      title: `Filter by city "${entities.cities[0]}"`,
+      intent: `Select or filter for the city "${entities.cities[0]}" using the page's city/location selector`,
+      successCriteria: `The page is filtered to show results for "${entities.cities[0]}" only`,
+      suggestedTools: ["browser_interact", "browser_analyze_page"],
+      stepBudget: 3,
+      depends_on: [enforced[Math.max(0, insertIndex - 1)]?.id ?? "st1"],
+    };
+
+    // Renumber subsequent steps
+    const result = [
+      ...enforced.slice(0, insertIndex),
+      cityFilterStep,
+      ...enforced.slice(insertIndex).map((st, i) => ({
+        ...st,
+        id: `st${insertIndex + 2 + i}`,
+      })),
+    ];
+
+    return result;
+  }
+
+  return enforced;
+}
+
+/**
+ * Inject a deep-link sub-task when the skill cache has matching deep-link hints.
+ * Replaces sub-task 1 with a direct navigation to the booking/search page,
+ * avoiding the wasteful "find the link" roundtrip.
+ */
+export function injectDeepLinkSubTask(
+  plan: Omit<GoalPlan, "subTasks"> & { subTasks: SubTask[] },
+  skill: { patterns?: Array<{ deepLinkHints?: Array<{ matchKeywords: string[]; targetUrl: string; description: string }> }> } | null,
+): SubTask[] {
+  if (!skill?.patterns) return plan.subTasks;
+
+  // Collect all deep-link hints from all patterns
+  const allHints = skill.patterns.flatMap((p) => p.deepLinkHints ?? []);
+  if (allHints.length === 0) return plan.subTasks;
+
+  // Normalize goal text for matching: lowercase + words
+  const goalWords = new Set(
+    (plan.sanitizedGoal + " " + plan.originalGoal)
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length >= 2),
+  );
+
+  // Find first hint where ANY keyword matches
+  const matchingHint = allHints.find((hint) =>
+    hint.matchKeywords.some((kw) => goalWords.has(kw.toLowerCase())),
+  );
+
+  if (!matchingHint) return plan.subTasks;
+
+  // Replace sub-task 1 with a deep-link navigation
+  const deepLinkStep: SubTask = {
+    id: "st1",
+    title: `Deep-link to ${matchingHint.description}`,
+    intent: `Navigate directly to ${matchingHint.description}: ${matchingHint.targetUrl}`,
+    successCriteria: `The browser is on the ${matchingHint.description} page (${matchingHint.targetUrl})`,
+    suggestedTools: ["browser_navigate", "browser_analyze_page"],
+    stepBudget: 2,
+    depends_on: [],
+  };
+
+  // Renumber remaining sub-tasks and update their depends_on
+  const remaining = plan.subTasks.slice(1).map((st, i) => ({
+    ...st,
+    id: `st${i + 2}`,
+    depends_on: st.depends_on.map((dep) => {
+      if (dep === "st1") return "st1"; // Point to the new deep-link step
+      // Shift other references: st2 → st3, st3 → st4, etc.
+      const depNum = parseInt(dep.replace("st", ""));
+      return isNaN(depNum) ? dep : `st${depNum + 1}`;
+    }),
+  }));
+
+  return [deepLinkStep, ...remaining];
+}
+
 // ---------------------------------------------------------------------------
 // Phase 0 (optional): pre-flight entity resolution via browser_search
 // ---------------------------------------------------------------------------
 
 export type SearchFn = (query: string) => Promise<string>;
+
+/** Extract domain name from a goal string, e.g. "cgv.vn" from "go to cgv.vn and find SUPERGIRL". */
+export function extractDomainFromGoal(goal: string): string | null {
+  // Common known domains
+  const knownDomains = [
+    "cgv.vn",
+    "vnexpress.net",
+    "tuoitre.vn",
+    "youtube.com",
+    "google.com",
+    "bonbanh.com",
+    "oto.com.vn",
+    "edition.cnn.com",
+  ];
+  const goalLower = goal.toLowerCase();
+  for (const domain of knownDomains) {
+    if (goalLower.includes(domain)) {
+      return domain;
+    }
+  }
+  // Fallback: try to extract from "go to <domain>" or "visit <domain>"
+  const m = goal.match(/(?:go\s+to|visit|navigate\s+to)\s+(?:https?:\/\/)?([\w.-]+\.\w{2,})/i);
+  if (m) {
+    return m[1];
+  }
+  return null;
+}
 
 async function preflightResolve(
   entities: GoalEntities,
@@ -717,6 +925,31 @@ export async function planGoal(input: PlanGoalInput): Promise<GoalPlan> {
 
   if (subTasks.length === 0) {
     subTasks = fallbackDecomposition(sanitizedGoal, strategy, entities, outputSpec);
+  }
+
+  // --- Post-processing: enforce SPA budget floors and inject deep-links ---
+  subTasks = enforceSpaBudgetFloors(subTasks, strategy, outputSpec, entities);
+
+  // Build the plan so far (for injectDeepLinkSubTask)
+  const preLinkPlan: Omit<GoalPlan, "subTasks"> & { subTasks: SubTask[] } = {
+    originalGoal: goal,
+    sanitizedGoal,
+    entities,
+    outputSpec,
+    strategy,
+    strategyRationale,
+    subTasks,
+    replanCount,
+    preflightPerformed,
+  };
+
+  // Try to inject a deep-link shortcut based on skill hints
+  const domainFromGoal = extractDomainFromGoal(goal);
+  if (domainCached && domainFromGoal) {
+    const skill = skillManager.loadSkill(domainFromGoal);
+    if (skill) {
+      subTasks = injectDeepLinkSubTask(preLinkPlan, skill);
+    }
   }
 
   return {

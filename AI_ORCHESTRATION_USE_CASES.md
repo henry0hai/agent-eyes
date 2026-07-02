@@ -260,7 +260,7 @@ From your service, you do not call an HTTP endpoint. Instead, you connect to the
 npm run dev
 ```
 
-2. **In your service, spawn the server and create an MCP client**
+1. **In your service, spawn the server and create an MCP client**
 
 ```typescript
 import { spawn } from 'child_process';
@@ -274,7 +274,7 @@ const server = spawn('npm', ['run', 'dev'], {
 // (e.g., @modelcontextprotocol/sdk)
 ```
 
-3. **Call the tool with your goal**
+1. **Call the tool with your goal**
 
 ```typescript
 const result = await mcpClient.callTool('ai_orchestrate_workflow', {
@@ -284,7 +284,7 @@ const result = await mcpClient.callTool('ai_orchestrate_workflow', {
 });
 ```
 
-4. **Validate and use the result**
+1. **Validate and use the result**
 
 ```typescript
 if (result.success && result.extractionDetails.view_count.confidence > 0.8) {
@@ -294,7 +294,7 @@ if (result.success && result.extractionDetails.view_count.confidence > 0.8) {
 
 ### Example: Node.js Integration
 
-See [examples/ai-orchestrate-mcp-client.ts](examples/ai-orchestrate-mcp-client.ts) for a complete working example.
+See [agents/ai-orchestrate-mcp-client.ts](agents/ai-orchestrate-mcp-client.ts) for a complete working example.
 
 ## Validation & Testing
 
@@ -475,5 +475,5 @@ If the response is an error, inspect the `error` field or the top-level error te
 - [README.md](README.md#client-integration--production-simulation)
 - [EXTRACTION_PHASES.md](EXTRACTION_PHASES.md) - Detailed 5-phase extraction architecture
 - [SCREENSHOT_FIX.md](SCREENSHOT_FIX.md) - SPA hydration wait logic
-- [examples/ai-orchestrate-mcp-client.ts](examples/ai-orchestrate-mcp-client.ts)
+- [agents/ai-orchestrate-mcp-client.ts](agents/ai-orchestrate-mcp-client.ts)
 - [tests/integration/ai-orchestrate-mcp-client.test.ts](tests/integration/ai-orchestrate-mcp-client.test.ts)

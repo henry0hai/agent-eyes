@@ -3,10 +3,10 @@
  * Skill CLI — manage learned domain skills stored in ./agent-skills/
  *
  * Usage:
- *   npx tsx examples/skill-cli.ts list
- *   npx tsx examples/skill-cli.ts show <domain>
- *   npx tsx examples/skill-cli.ts delete <domain>
- *   npx tsx examples/skill-cli.ts refresh <url>   (re-runs browser_analyze_page)
+ *   npx tsx agents/skill-cli.ts list
+ *   npx tsx agents/skill-cli.ts show <domain>
+ *   npx tsx agents/skill-cli.ts delete <domain>
+ *   npx tsx agents/skill-cli.ts refresh <url>   (re-runs browser_analyze_page)
  */
 
 import { SkillManager } from "../src/ai/skill-manager.js";
@@ -78,7 +78,7 @@ switch (command) {
       process.exit(1);
     }
     console.log(`To refresh skill for ${target}:`);
-    console.log(`  npx tsx examples/general-agent-client.ts "analyze ${target}" --force-reanalyze`);
+    console.log(`  npx tsx agents/general-agent-client.ts "analyze ${target}" --force-reanalyze`);
     console.log(`Or run the agent with --force-reanalyze flag (coming soon).`);
     break;
   }
@@ -94,9 +94,9 @@ Commands:
   refresh <url>           Instructions to refresh a skill
 
 Examples:
-  npx tsx examples/skill-cli.ts list
-  npx tsx examples/skill-cli.ts show vnexpress.net
-  npx tsx examples/skill-cli.ts delete vnexpress.net
+  npx tsx agents/skill-cli.ts list
+  npx tsx agents/skill-cli.ts show vnexpress.net
+  npx tsx agents/skill-cli.ts delete vnexpress.net
     `);
     break;
   }

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { runAiOrchestrateMcpClient } from "../../src/examples/ai-orchestrate-mcp-client.js";
+import { runAiOrchestrateMcpClient } from "../../src/ai/mcp-client.js";
 
 const repoRoot = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const fixtureServer = path.resolve(repoRoot, "tests/fixtures/mock-ai-orchestrator-server.ts");

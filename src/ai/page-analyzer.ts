@@ -10,6 +10,8 @@ import { load } from "cheerio";
 import TurndownService from "turndown";
 import { ANALYSIS_CHUNK_CHARS, estimateTokens } from "../utils/tokenizer.js";
 import type { OllamaClient } from "./ollama-client.js";
+import type { UrlConfidence } from "./run-evaluator.js";
+import { getUrlConfidence, isLikelyArticleUrl } from "./run-evaluator.js";
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 
@@ -173,7 +175,7 @@ CRITICAL RULES for CSS selectors (contentSelectors and noiseSelectors):
 function isValidCssSelector(s: string): boolean {
   if (!s || s.trim().length === 0) return false;
   if (s.trim().startsWith("/*") || s.trim().startsWith("//")) return false;
-  
+
   const trimmed = s.trim();
   // Reject bare generic tags that represent layout rather than semantic items
   const genericBareTags = ["li", "ul", "ol", "div", "span", "p", "a", "section", "main", "body", "html", "hgroup"];
@@ -215,16 +217,16 @@ export async function buildPageMap(
   const summaryOrTreeBlock = treeText
     ? `Simplified Interactive DOM Tree:\n${treeText}`
     : `Chunk Summaries:\n${chunks
-        .map((c) => `=== Chunk ${c.index + 1} ===\n${c.summary || c.content.slice(0, 500)}`)
-        .join("\n\n")}`;
+      .map((c) => `=== Chunk ${c.index + 1} ===\n${c.summary || c.content.slice(0, 500)}`)
+      .join("\n\n")}`;
 
   // Real DOM-observed candidate selectors — pre-computed so the LLM picks
   // from selectors that actually exist on the page instead of guessing.
   const domCandidates = html ? extractDomCandidateSelectors(html, 12) : [];
   const candidateBlock = domCandidates.length > 0
     ? `\n\nCandidate selectors observed in the live DOM (use these when relevant):\n${domCandidates
-        .map((c) => `- ${c.selector} (matches=${c.matchCount}, textLen=${c.totalTextLength})`)
-        .join("\n")}`
+      .map((c) => `- ${c.selector} (matches=${c.matchCount}, textLen=${c.totalTextLength})`)
+      .join("\n")}`
     : "";
 
   const prompt = `URL: ${url}
@@ -368,6 +370,8 @@ export interface StructuredItem {
   text?: string;
   /** Absolute URL of the primary link inside the item */
   url?: string;
+  /** Heuristic URL confidence used by news-gathering flows. */
+  urlConfidence?: UrlConfidence;
   /** Absolute URL of the primary image inside the item (lazy-load attrs supported) */
   image?: string;
   /** Up to 5 additional unique absolute links found inside the item */
@@ -490,6 +494,14 @@ export function extractStructuredItems(
         }
         if (resolvedHrefs.length >= 6) break;
       }
+
+      // Sort resolvedHrefs so that high-confidence article URLs come first
+      resolvedHrefs.sort((a, b) => {
+        const aConf = isLikelyArticleUrl(a) ? 1 : 0;
+        const bConf = isLikelyArticleUrl(b) ? 1 : 0;
+        return bConf - aConf;
+      });
+
       const url = resolvedHrefs[0];
       const extraLinks = url ? resolvedHrefs.slice(1, 6) : resolvedHrefs.slice(0, 5);
 
@@ -542,7 +554,7 @@ export function extractStructuredItems(
         index: idx,
         ...(headline ? { headline } : {}),
         ...(text ? { text } : {}),
-        ...(url ? { url } : {}),
+        ...(url ? { url, urlConfidence: getUrlConfidence(url) } : {}),
         ...(image ? { image } : {}),
         ...(extraLinks.length > 0 ? { links: extraLinks } : {}),
       });
@@ -744,7 +756,7 @@ export function extractDomain(url: string): string {
  */
 export function extractHeuristicSelectors(chunks: PageChunk[], url: string): string[] {
   const domain = extractDomain(url);
-  
+
   // Specific fallback for YouTube — path-aware selectors
   if (domain.includes("youtube.com") || domain.includes("youtu.be")) {
     let urlPath = "/";

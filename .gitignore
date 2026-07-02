@@ -22,3 +22,4 @@ playwright/.auth/
 
 # Agent learned skills (keep local, commit carefully)
 agent-skills/*.json
+agent-skills/_runs

@@ -4,7 +4,7 @@ Agent Eyes is an MCP server that combines Playwright browser automation with LLM
 
 ## System Diagram
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
 │                    MCP Client                               │
 │            (Your AI Agent / Application)                    │
@@ -127,6 +127,15 @@ Coordinates high-level tasks by making decisions and executing actions in sequen
 - Tracks history + reasoning
 - Returns final result with confidence
 
+#### `general-agent-client.ts` (example orchestration loop)
+
+- Uses the same MCP tools but adds **plan-aware runtime guards** for long multi-step goals.
+- Enforces **news-item quality thresholds** before allowing sub-task advancement or final completion.
+- Applies **URL confidence scoring** (article vs hub/category) to reduce low-signal citations.
+- Runs deterministic **shortfall recovery** (infinite scroll re-analysis, then fallback listing-page navigation).
+- Builds focused prompt context with **semantic chunk boundaries** to preserve section-level meaning.
+- Wraps MCP tool calls with timeout-safe error handling so single call timeouts degrade into recoverable tool failures rather than terminating the entire run.
+
 **Flow**:
 
 ```txt
@@ -145,6 +154,10 @@ Execute action via browser tool (and check for success)
 Append to history
     ↓
 Check success criteria: Advance sub-task index if met and action succeeded
+    ↓
+[Quality Gates] Block premature complete/advance for collection goals when threshold not met
+    ↓
+[Recovery] Try scroll-based gather, then fallback listing pages when shortfall persists
     ↓
 Loop until final sub-task completed or maxSteps/budget exceeded
     ↓

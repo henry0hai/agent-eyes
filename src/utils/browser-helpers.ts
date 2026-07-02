@@ -123,7 +123,7 @@ export async function waitForPageReady(
     } else {
       // For other pages, just let networkidle complete if not already done
       try {
-        await page.waitForLoadState("networkidle", { timeout: 1000 });
+        await page.waitForLoadState("networkidle", { timeout: waitTimeoutMs });
       } catch {
         // Proceed if timeout (page might already be idle)
       }
