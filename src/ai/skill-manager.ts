@@ -209,24 +209,46 @@ export class SkillManager {
     const skill = this.loadSkill(domain);
     if (!skill) return null;
 
+    let cleanUrl = url.replace(/#.*$/, "").replace(/\?.*$/, "");
+    let parsed: URL;
+    try {
+      parsed = new URL(cleanUrl);
+    } catch {
+      return null;
+    }
+    
+    const hostAndPath = `${parsed.hostname.replace(/^www\./i, "")}${parsed.pathname}`.replace(/\/$/, "");
+
+    // 1. Strict match: pattern converted to regex with segment-level matching
+    const strictMatches = skill.patterns.filter((p) => {
+      if (p.urlPattern === domain) return false;
+      const escapedPattern = this.escapeRegex(p.urlPattern).replace(/\\\*/g, "[^/]+");
+      const re = new RegExp(`^${escapedPattern}/?$`, "i");
+      return re.test(hostAndPath);
+    });
+
+    if (strictMatches.length > 0) {
+      strictMatches.sort((a, b) => {
+        const lenDiff = b.urlPattern.length - a.urlPattern.length;
+        if (lenDiff !== 0) return lenDiff;
+        return (b.qualityScore ?? 0.5) - (a.qualityScore ?? 0.5);
+      });
+      return { skill, pattern: strictMatches[0] };
+    }
+
+    // 2. Fallback: substring match (for backward compatibility with legacy patterns)
     const exactMatches = skill.patterns.filter(
       (p) => url.includes(p.urlPattern) && p.urlPattern !== domain
     );
     if (exactMatches.length > 0) {
-      // Tie-break by qualityScore (highest first)
       exactMatches.sort((a, b) => (b.qualityScore ?? 0.5) - (a.qualityScore ?? 0.5));
       return { skill, pattern: exactMatches[0] };
     }
 
-    // Domain-level fallback is only safe at site root.
+    // 3. Domain fallback at site root
     let isSiteRoot = false;
-    try {
-      const u = new URL(url);
-      const segments = u.pathname.split("/").filter(Boolean);
-      isSiteRoot = segments.length === 0;
-    } catch {
-      isSiteRoot = false;
-    }
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    isSiteRoot = segments.length === 0;
 
     if (!isSiteRoot) return null;
 
@@ -509,11 +531,26 @@ export class SkillManager {
     try {
       const u = new URL(url);
       const segments = u.pathname.split("/").filter(Boolean);
-      // Use first 2 path segments as the pattern, or just the domain
-      if (segments.length >= 1) {
-        return `${domain}/${segments.slice(0, 2).join("/")}`;
-      }
-      return domain;
+      if (segments.length === 0) return domain;
+
+      // Map segments to detect dynamic ones
+      const mapped = segments.map((seg, idx) => {
+        const isLast = idx === segments.length - 1;
+        const hasDigits = /\d/.test(seg);
+        const hasHyphens = /-/.test(seg);
+        const isHtml = /\.html?$/i.test(seg);
+
+        if (isLast && segments.length >= 3 && (hasDigits || hasHyphens || isHtml)) {
+          return "*";
+        }
+        return seg;
+      });
+
+      // Keep up to 4 segments in pattern to prevent excessive path nesting
+      const sliceLimit = mapped.includes("*") ? Math.min(mapped.indexOf("*") + 1, 4) : 3;
+      const sliced = mapped.slice(0, sliceLimit);
+
+      return `${domain}/${sliced.join("/")}`;
     } catch {
       return domain;
     }
