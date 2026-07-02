@@ -69,6 +69,19 @@ export function containsTargetCinema(text: string, cinemaName: string | undefine
   return totalMatched >= minTotal && hasSpecific;
 }
 
+export function containsTargetMovie(text: string, movieName: string | undefined): boolean {
+  if (!movieName) return true;
+  const hay = stripDiacritics(text.toLowerCase());
+  const tokens = normalizeWords(movieName)
+    .map((w) => w.replace(/s$/, ""));
+  if (tokens.length === 0) return true;
+
+  const hayNorm = hay.replace(/s\b/g, "");
+  const totalMatched = tokens.filter((t) => hayNorm.includes(t)).length;
+  const minTotal = Math.max(1, Math.ceil(tokens.length * 0.5));
+  return totalMatched >= minTotal;
+}
+
 export function hasRequestedTomorrowSignal(text: string, entities: any, goalText: string): boolean {
   const g = goalText.toLowerCase();
   const asksTomorrow = /tomorrow|ngày\s*mai/.test(g)
@@ -121,6 +134,15 @@ export function isCgvShowtimeMismatch(state: GeneralAgentState, targetCinema: st
     return false;
   }
 
+  // If we are currently on the target cinema's page, and it has times rendered in the DOM/focusedContent,
+  // then we have valid matching showtimes.
+  if (
+    containsTargetCinema(state.currentUrl, targetCinema) &&
+    (/\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent))
+  ) {
+    return false;
+  }
+
   const targetCinemaTokens = normalizeWords(targetCinema)
     .filter((w) => !["cgv", "mall", "aeon", "cinema", "theatre", "theater"].includes(w));
   if (targetCinemaTokens.length === 0) return false;
@@ -156,6 +178,54 @@ export function isCgvShowtimeMismatch(state: GeneralAgentState, targetCinema: st
   return false;
 }
 
+/**
+ * Helper to check if showtimes in collectedData match the target date on cgv.vn.
+ * Returns true if showtimes exist in memory but none of their ticket booking URLs
+ * match the target date format (e.g. /dy/YYYYMMDD).
+ */
+export function isCgvShowtimeDateMismatch(state: GeneralAgentState, goalText: string): boolean {
+  if (!/cgv\.vn/.test(state.currentUrl || "")) {
+    return false;
+  }
+  const g = goalText.toLowerCase();
+  const asksTomorrow = g.includes("tomorrow") || g.includes("mai") || g.includes("mốt");
+  const asksToday = g.includes("today") || g.includes("nay") || g.includes("hôm nay");
+
+  if (!asksTomorrow && !asksToday) return false;
+
+  const now = new Date();
+  const targetDate = asksTomorrow
+    ? new Date(now.getTime() + 24 * 3600 * 1000)
+    : now;
+
+  const mm = String(targetDate.getMonth() + 1).padStart(2, "0");
+  const dd = String(targetDate.getDate()).padStart(2, "0");
+  const compactDate = `${targetDate.getFullYear()}${mm}${dd}`; // e.g., "20260702"
+  const formattedDmy = `${dd}/${mm}`; // e.g., "02/07" or "2/7"
+
+  // If the current page contains the formatted date, and it has times:
+  const pageText = `${state.overallSummary} ${state.focusedContent}`.toLowerCase();
+  if (
+    (pageText.includes(compactDate) || pageText.includes(formattedDmy)) &&
+    (/\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent))
+  ) {
+    return false;
+  }
+
+  const foundItems = extractFoundItems(state.collectedData);
+  const showtimeUrls = foundItems
+    .map((it) => it.url || "")
+    .filter((url) => url.includes("booking/tickets/site/"));
+
+  if (showtimeUrls.length > 0) {
+    const hasMatchingDate = showtimeUrls.some((url) => url.includes(`/dy/${compactDate}`));
+    return !hasMatchingDate;
+  }
+
+  return false;
+}
+
+
 
 export function getShowtimeGoalStatus(
   state: GeneralAgentState,
@@ -174,13 +244,22 @@ export function getShowtimeGoalStatus(
   const entities = state.plan?.entities;
   const blob = buildStrictEvidenceBlob(state);
 
-  const hasShowtimes =
-    /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(blob) ||
-    /\b\d{1,2}\s*(?:am|pm)\b/i.test(blob) ||
-    /showtime|session-time|lịch\s*chiếu|suất\s*chiếu/.test(blob);
+  let hasShowtimes = false;
+  if (/cgv\.vn/.test(state.currentUrl || "")) {
+    const hasTimesOnCurrentPage = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent);
+    const foundItems = extractFoundItems(state.collectedData);
+    const showtimeUrls = foundItems
+      .map((it) => it.url || "")
+      .filter((url) => url.includes("booking/tickets/site/"));
+    hasShowtimes = hasTimesOnCurrentPage || showtimeUrls.length > 0;
+  } else {
+    hasShowtimes =
+      /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(blob) ||
+      /\b\d{1,2}\s*(?:am|pm)\b/i.test(blob);
+  }
 
-  const targetMovie = entities?.movies?.[0]?.toLowerCase() ?? "";
-  const hasMovie = targetMovie.length > 0 ? blob.includes(targetMovie) : true;
+  const targetMovie = entities?.movies?.[0] as string | undefined;
+  const hasMovie = containsTargetMovie(blob, targetMovie);
 
   const targetCinema = entities?.cinemas?.[0] as string | undefined;
   let hasCinema = targetCinema
@@ -191,7 +270,10 @@ export function getShowtimeGoalStatus(
     hasCinema = false;
   }
 
-  const hasTomorrowSignal = hasRequestedTomorrowSignal(blob, entities, goalText);
+  let hasTomorrowSignal = hasRequestedTomorrowSignal(blob, entities, goalText);
+  if (hasTomorrowSignal && isCgvShowtimeDateMismatch(state, goalText)) {
+    hasTomorrowSignal = false;
+  }
 
   const missing: string[] = [];
   if (!hasMovie) missing.push("movie");
@@ -525,13 +607,28 @@ export function verifySubTaskEvidence(
   if (isShowtimeExtractionTask) {
     const targetMovie = entities?.movies?.[0] as string | undefined;
     const targetCinema = entities?.cinemas?.[0] as string | undefined;
-    const hasMovie = !targetMovie || strictEvidenceBlob.includes(targetMovie.toLowerCase());
+    const hasMovie = containsTargetMovie(strictEvidenceBlob, targetMovie);
     let hasCinema = containsTargetCinema(strictEvidenceBlob, targetCinema);
     if (hasCinema && isCgvShowtimeMismatch(state, targetCinema)) {
       hasCinema = false;
     }
-    const hasDate = hasRequestedTomorrowSignal(strictEvidenceBlob, entities, state.plan?.sanitizedGoal ?? "");
-    const hasTimes = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(strictEvidenceBlob) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(strictEvidenceBlob);
+    let hasDate = hasRequestedTomorrowSignal(strictEvidenceBlob, entities, state.plan?.sanitizedGoal ?? "");
+    if (hasDate && isCgvShowtimeDateMismatch(state, state.plan?.sanitizedGoal ?? "")) {
+      hasDate = false;
+    }
+    let hasTimes = false;
+    if (/cgv\.vn/.test(state.currentUrl || "")) {
+      const hasTimesOnCurrentPage = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent);
+      const foundItems = extractFoundItems(state.collectedData);
+      const showtimeUrls = foundItems
+        .map((it) => it.url || "")
+        .filter((url) => url.includes("booking/tickets/site/"));
+      hasTimes = hasTimesOnCurrentPage || showtimeUrls.length > 0;
+    } else {
+      hasTimes =
+        /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(strictEvidenceBlob) ||
+        /\b\d{1,2}\s*(?:am|pm)\b/i.test(strictEvidenceBlob);
+    }
     if (!(hasMovie && hasCinema && hasDate && hasTimes)) {
       return {
         ok: false,

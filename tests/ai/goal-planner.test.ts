@@ -59,7 +59,7 @@ function writeCgvSkill(dir: string) {
 // ---------------------------------------------------------------------------
 
 describe("heuristicStrategy (no LLM)", () => {
-  it("picks movie-first when both movie and cinema are present", () => {
+  it("picks location-first when both movie and cinema are present", () => {
     const entities: GoalEntities = {
       movies: ["Supergirl"],
       cinemas: ["CGV AEON Mall Tan Phu"],
@@ -67,7 +67,7 @@ describe("heuristicStrategy (no LLM)", () => {
       dateRange: "next week",
       otherTargets: [],
     };
-    expect(heuristicStrategy(entities)).toBe("movie-first");
+    expect(heuristicStrategy(entities)).toBe("location-first");
   });
 
   it("picks location-first when only a cinema is named", () => {

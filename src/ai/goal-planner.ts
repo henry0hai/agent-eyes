@@ -318,8 +318,8 @@ Available strategies:
 - "direct-navigate": for simple goals with a clear URL (news sites, simple lookups)
 
 Rules:
-- If entities.movies has a specific film title AND entities.cinemas has a specific cinema → prefer "movie-first"
-- If entities.cinemas is populated but entities.movies is empty → prefer "location-first"
+- If entities.cinemas has a specific cinema → prefer "location-first" (even if a film title is also mentioned, because cinema location pages are much cleaner and more reliable to navigate than movie-specific booking flow modals)
+- If entities.movies has a specific film title but no cinema is specified → prefer "movie-first"
 - If no clear domain/URL in the goal → use "search-first"
 - Otherwise → "direct-navigate"
 
@@ -351,7 +351,6 @@ Return JSON:
 
 /** Pure-heuristic strategy selection (no LLM needed). */
 export function heuristicStrategy(entities: GoalEntities): Strategy {
-  if (entities.movies.length > 0 && entities.cinemas.length > 0) return "movie-first";
   if (entities.cinemas.length > 0) return "location-first";
   if (entities.movies.length > 0) return "search-first";
   return "direct-navigate";
@@ -408,6 +407,15 @@ MUST return EXACTLY 5 atomic sub-tasks in this order (adjust IDs to st1-st5):
   4. Open the booking modal or showtime widget (budget 4)
   5. Select the cinema "${entities.cinemas[0] ?? "the specified cinema"}" and verify date tabs visible (budget 4)
   6. ${entities.cities.length > 0 ? "(becomes step 6)" : "(becomes step 5)"} Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} and extract showtimes (budget 6)
+
+IMPORTANT — LOCATION-FIRST SPA GOALS (location-first strategy):
+If strategy is "location-first" and entities has a specific cinema:
+MUST return EXACTLY 4 atomic sub-tasks in this order (adjust IDs to st1-st4):
+  1. Navigate to the main cinema / locations index page (budget 2)
+  2. Locate and click/navigate to the dedicated cinema page for "${entities.cinemas[0] ?? "the specified cinema"}" (budget 3)
+  3. Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} on the cinema page (budget 4)
+  4. Find the movie "${entities.movies[0] ?? "the specified movie"}" in the listing and extract its showtimes (budget 6)
+
 
 IMPORTANT — NEWS / LISTING SHORTCUT:
 If the goal is "list N news", "summarize N articles", "top N items", "latest headlines", etc.,

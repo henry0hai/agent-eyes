@@ -46,12 +46,20 @@ export function applyToolResult(args: ApplyToolResultArgs): ApplyToolResultOutco
   let toolSucceeded = true;
 
   try {
-    const parsed = JSON.parse(resultText);
+    let parsed = JSON.parse(resultText);
     if (parsed.isError) {
       toolSucceeded = false;
     }
     if (decision.action === "browser_interact" && parsed.success === false) {
       toolSucceeded = false;
+    }
+
+    if (decision.action === "browser_navigate") {
+      if (parsed.statusCode === 404) {
+        toolSucceeded = false;
+        resultText = `Error: Navigation failed. The URL ${parsed.finalUrl || parsed.url} returned a 404 Not Found HTTP status code. Do NOT try to invent/guess URLs. Only use URLs that you have actually seen in search results or clickable links on functional pages.`;
+        parsed = { isError: true, error: resultText };
+      }
     }
 
     if (decision.action === "browser_navigate" || decision.action === "browser_search") {

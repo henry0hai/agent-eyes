@@ -5,6 +5,8 @@ import {
   verifySubTaskEvidence,
   isCgvShowtimeMismatch,
   buildStrictEvidenceBlob,
+  isCgvShowtimeDateMismatch,
+  getShowtimeGoalStatus,
 } from "../../src/ai/agent-evidence.js";
 import { createInitialGeneralAgentState } from "../../src/ai/general-agent-state.js";
 import type { SubTask } from "../../src/ai/goal-planner.js";
@@ -165,5 +167,99 @@ describe("agent-evidence — cgv showtime matching and log filtering", () => {
     );
     expect(isCgvShowtimeMismatch(state, "CGV AEON MALL Tan Phu")).toBe(false);
   });
+
+  it("detects cgv showtime date mismatch", () => {
+    const state = createInitialGeneralAgentState();
+    state.currentUrl = "https://www.cgv.vn/default/minions-monsters.html";
+    
+    const now = new Date();
+    const mmToday = String(now.getMonth() + 1).padStart(2, "0");
+    const ddToday = String(now.getDate()).padStart(2, "0");
+    const compactToday = `${now.getFullYear()}${mmToday}${ddToday}`;
+
+    const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+    const mmTomorrow = String(tomorrow.getMonth() + 1).padStart(2, "0");
+    const ddTomorrow = String(tomorrow.getDate()).padStart(2, "0");
+    const compactTomorrow = `${tomorrow.getFullYear()}${mmTomorrow}${ddTomorrow}`;
+
+    // Tomorrow date query should treat today's showtime as mismatch.
+    state.collectedData = [
+      `Found: 12:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551748/dy/${compactToday})`,
+    ];
+    expect(isCgvShowtimeDateMismatch(state, "Go tomorrow")).toBe(true);
+
+    // If we add a matching tomorrow showtime, it should NOT be a mismatch.
+    state.collectedData.push(
+      `Found: 16:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551750/dy/${compactTomorrow})`
+    );
+    expect(isCgvShowtimeDateMismatch(state, "Go tomorrow")).toBe(false);
+  });
+
+  it("detects today vs tomorrow mismatch when today is requested", () => {
+    const state = createInitialGeneralAgentState();
+    state.currentUrl = "https://www.cgv.vn/default/minions-monsters.html";
+
+    const now = new Date();
+    const mmToday = String(now.getMonth() + 1).padStart(2, "0");
+    const ddToday = String(now.getDate()).padStart(2, "0");
+    const compactToday = `${now.getFullYear()}${mmToday}${ddToday}`;
+
+    const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+    const mmTomorrow = String(tomorrow.getMonth() + 1).padStart(2, "0");
+    const ddTomorrow = String(tomorrow.getDate()).padStart(2, "0");
+    const compactTomorrow = `${tomorrow.getFullYear()}${mmTomorrow}${ddTomorrow}`;
+
+    // Today is requested. Tomorrow's showtime is a mismatch.
+    state.collectedData = [
+      `Found: 12:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551748/dy/${compactTomorrow})`,
+    ];
+    expect(isCgvShowtimeDateMismatch(state, "Go today")).toBe(true);
+
+    // If today's showtime is added, mismatch should be false.
+    state.collectedData.push(
+      `Found: 16:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551750/dy/${compactToday})`
+    );
+    expect(isCgvShowtimeDateMismatch(state, "Go today")).toBe(false);
+  });
+
+  it("checks getShowtimeGoalStatus requirements for cgv.vn", () => {
+    const state = createInitialGeneralAgentState();
+    state.currentUrl = "https://www.cgv.vn/default/cinox/site/cgv-celadon-tan-phu";
+    state.plan = {
+      sanitizedGoal: "Go to cgv.vn and find the movie schedule for Minion & Monster today at CGV AEON MALL Tan Phu",
+      strategy: "location-first",
+      entities: {
+        movies: ["Minion & Monster"],
+        cinemas: ["CGV AEON MALL Tan Phu"],
+        cities: [],
+        dateRange: "today",
+        otherTargets: [],
+      },
+      outputSpec: { format: "paragraph" },
+      subTasks: [],
+    };
+
+    // If collectedData only contains the movie name and a raw time without a ticket booking URL, it should fail.
+    state.collectedData = [
+      "Clickable widget: selector=\"#cgv_site_012\" text=\"CGV Aeon Tân Phú\"",
+      "Found: Minions & Monsters showing at 16:20",
+    ];
+    let status = getShowtimeGoalStatus(state, state.plan.sanitizedGoal);
+    expect(status.satisfied).toBe(false);
+    expect(status.missing).toContain("showtimes");
+
+    // Once a valid booking URL is added, it should succeed.
+    const now = new Date();
+    const mmToday = String(now.getMonth() + 1).padStart(2, "0");
+    const ddToday = String(now.getDate()).padStart(2, "0");
+    const compactToday = `${now.getFullYear()}${mmToday}${ddToday}`;
+
+    state.collectedData.push(
+      `Found: 16:20 (https://www.cgv.vn/default/cinemas/booking/tickets/site/012/seq/14551750/dy/${compactToday})`
+    );
+    status = getShowtimeGoalStatus(state, state.plan.sanitizedGoal);
+    expect(status.satisfied).toBe(true);
+  });
 });
+
 

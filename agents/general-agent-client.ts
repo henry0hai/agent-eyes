@@ -243,6 +243,33 @@ async function runAgent() {
           }
 
           decision = cleanAndParseJson(responseText);
+
+          // Tool normalization/rewriting mapper to recover from LLM top-level click/type/scroll/select hallucinations
+          if (decision && typeof decision === "object") {
+            const dec = decision as any;
+            const action = String(dec.action || "").toLowerCase().trim();
+            if (
+              action === "click" || action === "click_link" || action === "browser_click" ||
+              action === "type" || action === "browser_type" ||
+              action === "select" || action === "hover" || action === "scroll" || action === "browser_scroll"
+            ) {
+              let normAction = "click";
+              if (action.includes("type")) normAction = "type";
+              else if (action.includes("select")) normAction = "select";
+              else if (action.includes("hover")) normAction = "hover";
+              else if (action.includes("scroll")) normAction = "scroll";
+
+              console.log(`🪄 Rewriting hallucinated tool "${dec.action}" to "browser_interact" (${normAction}).`);
+              dec.arguments = {
+                action: normAction,
+                target: dec.arguments?.target || dec.arguments?.selector || "",
+                value: dec.arguments?.value || "",
+                key: dec.arguments?.key || "",
+              };
+              dec.action = "browser_interact";
+            }
+          }
+
           break; // Succeeded in generating and parsing!
         } catch (err: any) {
           console.warn(`⚠️ Generation/Parse attempt ${attempts} failed: ${err.message}`);
@@ -500,7 +527,15 @@ async function runAgent() {
         && state.analyzedUrls.has(state.currentUrl)
       ) {
         console.warn(`⚠️ Already analyzed ${state.currentUrl}. Redirecting to browser_evaluate_js for DOM inspection.`);
-        resultText = `Error: This page was already analyzed. The page content and selectors are already available in your context. If you need to interact with dynamic elements, use browser_evaluate_js to inspect the DOM (e.g., document.querySelectorAll('.day')) or use browser_get_network_logs to discover API endpoints. Do NOT call browser_analyze_page again on the same page.`;
+        let msg = `Error: This page was already analyzed. The page content and selectors are already available in your context. If you need to interact with dynamic elements, use browser_evaluate_js to inspect the DOM (e.g., document.querySelectorAll('.day')) or use browser_get_network_logs to discover API endpoints. Do NOT call browser_analyze_page again on the same page.`;
+        const previousWidgets = state.collectedData
+          .filter((f) => f.includes("Clickable widget:") || f.includes("Date tab:"))
+          .slice(0, 15)
+          .join("\n");
+        if (previousWidgets) {
+          msg += `\n\nHere are some of the known selectors found on this page during the previous analysis:\n${previousWidgets}`;
+        }
+        resultText = msg;
         state.history.push({ step, action: decision.action, result: resultText, signature: actionSignature, normalizedSignature });
         console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
         await captureDebugScreenshot(client, step, decision.action);
@@ -928,8 +963,10 @@ async function runAgent() {
         const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
         const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""} ${currentSubTask?.successCriteria ?? ""}`.toLowerCase();
         const isCinemaSelectionTask =
-          /cinema|theatre|theater|site|rạp|rap|tan\s*phu/.test(subTaskText) ||
-          state.currentSubTaskIndex >= (state.plan?.subTasks.length ?? 0) - 2;
+          (/cinema|theatre|theater|site|rạp|rap|tan\s*phu/.test(subTaskText) ||
+           (state.plan?.strategy === "movie-first" &&
+            state.currentSubTaskIndex >= (state.plan?.subTasks.length ?? 0) - 2)) &&
+          !/extract|list|showtime|timetable/i.test(subTaskText);
         let jsFailedOrEmpty = false;
         if (resultText.startsWith("Error:") || resultText.startsWith("Tool error:")) {
           jsFailedOrEmpty = true;
