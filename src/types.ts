@@ -42,3 +42,28 @@ export interface NetworkLog {
   contentType: string;
   timestamp: number;
 }
+
+// Structured extraction types
+export type ExtractionTemplateName = "showtime" | "news_article" | "product" | "search_result" | "generic";
+
+export interface ExtractionFieldDef {
+  key: string;
+  description: string;
+  minConfidence?: number;
+  criticality?: "high" | "medium" | "low";
+}
+
+export interface StructuredRecord {
+  [fieldKey: string]: string | undefined;
+}
+
+export interface StructuredExtractionResult {
+  url: string;
+  template: ExtractionTemplateName;
+  mode: "single" | "list";
+  items: StructuredRecord[];
+  totalCandidates: number;
+  averageConfidence: number;
+  extractionDurationMs: number;
+  restricted: boolean;
+}

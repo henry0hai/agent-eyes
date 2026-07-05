@@ -25,6 +25,8 @@ export interface GeneralAgentState {
   consecutiveExtractionFailures: number;
   consecutiveClickFailures: number;
   consecutiveEmptyArgFailures: number;
+  extractStructuredTimeoutCount: number; // Track browser_extract_structured timeouts
+  networkLogsCalledInSubtask: boolean; // Track if browser_get_network_logs was called for extraction sub-task
   lastActionSignature: string;
   forcedReanalyzeUrl: string;
   analyzedUrls: Set<string>;
@@ -40,6 +42,7 @@ export interface GeneralAgentState {
   skill: any | null;
   evaluationRetried: boolean;
   newsListingRecoveryCount: number;
+  structuredItems?: Record<string, any[]>; // Structured extraction results by template
 }
 
 export function createInitialGeneralAgentState(): GeneralAgentState {
@@ -58,6 +61,8 @@ export function createInitialGeneralAgentState(): GeneralAgentState {
     consecutiveExtractionFailures: 0,
     consecutiveClickFailures: 0,
     consecutiveEmptyArgFailures: 0,
+    extractStructuredTimeoutCount: 0,
+    networkLogsCalledInSubtask: false,
     lastActionSignature: "",
     forcedReanalyzeUrl: "",
     analyzedUrls: new Set<string>(),
@@ -73,6 +78,7 @@ export function createInitialGeneralAgentState(): GeneralAgentState {
     skill: null,
     evaluationRetried: false,
     newsListingRecoveryCount: 0,
+    structuredItems: {},
   };
 }
 

@@ -1,9 +1,11 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { cleanAndParseJson } from "../utils/json-parse.js";
 import {
+  containsTargetMovie,
   getRememberedTomorrowDateSelector,
   getShowtimeGoalStatus,
   normalizeWords,
+  stripDiacritics,
 } from "./agent-evidence.js";
 import { callTool } from "./agent-mcp-call.js";
 import { extractFoundItems } from "./chunked-answer-builder.js";
@@ -508,4 +510,309 @@ export async function attemptNewsListingRecovery(
     recovered: afterCount > beforeCount,
     summary: `Recovery attempted but still below threshold (${afterCount}/${quality.requestedItemCount} items).`,
   };
+}
+
+/**
+ * Resolves a missing/translated movie title. Scrapes visible titles on the page,
+ * applies fuzzy matching locally, and falls back to LLM semantic matching.
+ */
+export async function tryResolveMovieTitleMatch(
+  client: Client,
+  state: GeneralAgentState,
+  targetMovie: string,
+  model: string,
+  ollama: OllamaClient,
+): Promise<string | null> {
+  console.log(`🔍 Attempting fuzzy/semantic match for movie: "${targetMovie}"`);
+  
+  // 1. Scrape all titles visible in the DOM
+  const script = `
+    return (() => {
+      const selectors = [
+        '.movie-title', '.movie-name', '.product-title', '.film-title', '.film-label h3 a',
+        'h1', 'h2', 'h3', 'h4', '.product-name', '.movie-item h3', '.movie-item a', '.film-name'
+      ];
+      const found = [];
+      for (const sel of selectors) {
+        document.querySelectorAll(sel).forEach(el => {
+          const txt = el.textContent.trim();
+          if (txt.length > 2 && txt.length < 150 && !found.includes(txt)) {
+            found.push(txt);
+          }
+        });
+      }
+      return found.slice(0, 50);
+    })()
+  `;
+
+  let visibleTitles: string[] = [];
+  try {
+    const res = await callTool(client, "browser_evaluate_js", { script }, 15_000);
+    if (!res.startsWith("Error:")) {
+      const parsed = cleanAndParseJson(res) as any;
+      visibleTitles = parsed?.result ?? parsed ?? [];
+      if (!Array.isArray(visibleTitles)) visibleTitles = [];
+    }
+  } catch (err: any) {
+    console.warn(`⚠️ Failed to scrape visible titles: ${err.message}`);
+  }
+
+  if (visibleTitles.length === 0) {
+    console.log("⚠️ No movie titles found on the current page DOM.");
+    return null;
+  }
+
+  console.log(`📄 Visible titles on page: ${JSON.stringify(visibleTitles)}`);
+
+  // 2. Try local fuzzy matching
+  for (const title of visibleTitles) {
+    if (containsTargetMovie(title, targetMovie)) {
+      console.log(`✨ Local fuzzy match succeeded: "${targetMovie}" mapped to "${title}"`);
+      return title;
+    }
+  }
+
+  // 3. Fallback: LLM semantic translation matching
+  try {
+    console.log(`🤔 Asking LLM to match/translate "${targetMovie}" against visible titles...`);
+    const systemPrompt = `You are an assistant that resolves movie name translations, subtitles, or variations. Return JSON only.`;
+    const prompt = `The user is looking for the movie: "${targetMovie}".
+The webpage shows these titles:
+${visibleTitles.map((t, i) => `- ${t}`).join("\n")}
+
+If one of the titles on the page refers to the movie "${targetMovie}" (e.g. translated to Vietnamese, has a subtitle, or is slightly different), identify it.
+Return a JSON object with this shape:
+{
+  "matchedTitle": "exact title from the list, or null if none match"
+}`;
+
+    const response = await ollama.generate({
+      model,
+      system: systemPrompt,
+      prompt,
+      temperature: 0.1,
+      format: "json",
+    });
+
+    const parsed = cleanAndParseJson(response) as any;
+    const match = parsed?.matchedTitle;
+    if (match && visibleTitles.includes(match)) {
+      console.log(`✨ LLM semantic match succeeded: "${targetMovie}" mapped to "${match}"`);
+      return match;
+    }
+  } catch (err: any) {
+    console.warn(`⚠️ LLM title matching failed: ${err.message}`);
+  }
+
+  return null;
+}
+
+/**
+ * Fallback Google search to find the correct local title or CGV cinema details.
+ */
+export async function tryGoogleSearchDisambiguation(
+  client: Client,
+  state: GeneralAgentState,
+  targetMovie: string,
+  targetCinema: string,
+): Promise<{ resolvedTitle: string | null; redirectedUrl: string | null }> {
+  // If we are already on the target cinema's page, do not navigate away via Google Search fallback
+  const targetCinemaLower = targetCinema.toLowerCase();
+  const urlLower = state.currentUrl?.toLowerCase() || "";
+  const genericTokens = ["cgv", "mall", "aeon", "cinema", "theatre", "theater"];
+  const tokens = targetCinemaLower.split(/[\s-]+/).filter(t => t.length >= 2 && !genericTokens.includes(t));
+  const onTargetCinemaPage = tokens.length > 0 && tokens.every(tok => urlLower.includes(tok));
+
+  if (onTargetCinemaPage) {
+    console.log(`ℹ️ Already on target cinema page: ${state.currentUrl}. Skipping Google search fallback.`);
+    return { resolvedTitle: null, redirectedUrl: null };
+  }
+
+  console.log(`🔍 Falling back to Google search to disambiguate "${targetMovie}" and "${targetCinema}"`);
+  
+  const query = `${targetMovie} ${targetCinema} CGV Vietnam`;
+  try {
+    const searchResult = await callTool(client, "browser_search", { query }, 20_000);
+    if (searchResult.startsWith("Error:")) {
+      return { resolvedTitle: null, redirectedUrl: null };
+    }
+
+    // Capture standard SERP results into state memory
+    const items = extractFoundItems(state.collectedData);
+    
+    // Look for direct CGV site URLs in the search results
+    const cgvUrls = items
+      .map((it) => it.url || "")
+      .filter((u) => u.includes("cgv.vn") && !u.includes("google.com"));
+    
+    let targetUrl: string | null = null;
+    for (const url of cgvUrls) {
+      // Exclude direct ticket checkout/booking urls to prevent login redirects
+      if (url.includes("/booking/") || url.includes("/tickets/")) {
+        continue;
+      }
+      if (url.includes("/site/") || url.includes("/detail/")) {
+        targetUrl = url;
+        break;
+      }
+    }
+
+    if (targetUrl) {
+      console.log(`🚀 Found relevant CGV URL from search results: ${targetUrl}`);
+      // Navigate to the found URL
+      const navResult = await callTool(client, "browser_navigate", { url: targetUrl }, 30_000);
+      if (!navResult.startsWith("Error:")) {
+        try {
+          ingestNavigationResult(state, cleanAndParseJson(navResult));
+        } catch {
+          state.currentUrl = targetUrl;
+          state.currentPageType = "unknown";
+          state.analyzedUrls.add(targetUrl);
+        }
+        return { resolvedTitle: null, redirectedUrl: targetUrl };
+      }
+    }
+  } catch (err: any) {
+    console.warn(`⚠️ Google search disambiguation failed: ${err.message}`);
+  }
+
+  return { resolvedTitle: null, redirectedUrl: null };
+}
+
+/**
+ * Generic DOM schedule extractor that extracts a token-efficient text
+ * representation of all showtime-relevant nodes on the page (including texts and links)
+ * and asks the local LLM to extract format-grouped showtimes and booking URLs.
+ */
+export async function tryExtractShowtimesWithLLM(
+  client: Client,
+  targetMovie: string,
+  model: string,
+  ollama: OllamaClient
+): Promise<string | null> {
+  console.log(`🔍 Running generic LLM-based DOM schedule extraction for: "${targetMovie}"`);
+
+  try {
+    const debugTextLen = await callTool(client, "browser_evaluate_js", { script: "return document.body.innerText.length" }, 10_000);
+    const debugTimeCount = await callTool(client, "browser_evaluate_js", { script: "return Array.from(document.querySelectorAll('a, span, button, td, div')).filter(el => /^[0-9]{1,2}:[0-9]{2}$/.test(el.textContent.trim())).length" }, 10_000);
+    console.log(`ℹ️ Debug: DOM innerText length is ${debugTextLen}, time elements count is ${debugTimeCount}`);
+  } catch (e: any) {
+    console.warn(`⚠️ Debug check failed: ${e.message}`);
+  }
+
+  // First, run JS in browser to serialize all schedule-relevant nodes (text + links)
+  const script = `
+    return (() => {
+      // Find all elements containing times (e.g. "16:30" or "12:15 pm")
+      const timeElements = Array.from(document.querySelectorAll('a, span, button, td, div')).filter(el => {
+        const txt = el.textContent.trim();
+        return /^[0-9]{1,2}:[0-9]{2}$/.test(txt);
+      });
+
+      if (timeElements.length === 0) {
+        return null;
+      }
+
+      // Track containing parent elements to serialize
+      const containers = [];
+      for (const el of timeElements) {
+        let p = el.parentElement;
+        let depth = 0;
+        let bestContainer = el;
+        // Climb up to 7 levels to find the highest ancestor under 2500 characters
+        while (p && p.tagName !== 'BODY' && depth < 7) {
+          const txt = p.textContent.trim();
+          if (txt.length < 2500) {
+            bestContainer = p;
+          } else {
+            break;
+          }
+          p = p.parentElement;
+          depth++;
+        }
+        if (containers.indexOf(bestContainer) === -1) {
+          containers.push(bestContainer);
+        }
+      }
+
+      return containers.map(c => {
+        // Find all links that look like bookings/tickets/sites or are the time elements themselves
+        const links = Array.from(c.querySelectorAll('a'))
+          .map(a => ({
+            text: a.textContent.trim(),
+            href: a.href
+          }))
+          .filter(l => l.href && (l.href.includes('booking') || l.href.includes('tickets') || l.href.includes('site') || /[0-9]{1,2}:[0-9]{2}/.test(l.text)));
+
+        return {
+          text: c.textContent.replace(/\\s+/g, ' ').trim().slice(0, 3000),
+          links: links.slice(0, 30)
+        };
+      });
+    })()
+  `;
+
+  try {
+    let rawResult = await callTool(client, "browser_evaluate_js", { script }, 20_000);
+    if (rawResult.startsWith("Error:")) {
+      console.warn(`⚠️ Evaluate DOM serialization script failed: ${rawResult}`);
+      return null;
+    }
+
+    let parsedResult = cleanAndParseJson(rawResult) as any;
+    let serializedData = parsedResult?.result ?? parsedResult;
+    if (!serializedData || (Array.isArray(serializedData) && serializedData.length === 0)) {
+      console.log(`⚠️ No schedule-like containers found in the active DOM. Waiting 2.5s for AJAX content...`);
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      rawResult = await callTool(client, "browser_evaluate_js", { script }, 20_000);
+      if (rawResult.startsWith("Error:")) {
+        console.warn(`⚠️ Evaluate DOM serialization script retry failed: ${rawResult}`);
+        return null;
+      }
+      parsedResult = cleanAndParseJson(rawResult) as any;
+      serializedData = parsedResult?.result ?? parsedResult;
+    }
+
+    if (!serializedData || (Array.isArray(serializedData) && serializedData.length === 0)) {
+      console.log(`⚠️ No schedule-like containers found in the active DOM after retry.`);
+      return null;
+    }
+
+    // Now call local LLM (Ollama) to parse the serialized schedule
+    const prompt = `You are a precise data extractor. Your task is to extract showtimes for the movie "${targetMovie}" from the serialized cinema schedule data below.
+
+The target movie name is "${targetMovie}". Be aware that on the page, the title might be slightly different or translated (for example, "Minion & Monster" could be written in English as "MINIONS & MONSTERS" or translated to Vietnamese as "MINIONS & QUÁI VẬT"). You should resolve the closest match.
+
+Extract:
+1. The matched movie title as it appears on the page.
+2. The showtimes, grouped clearly by their formats/languages if different sections exist (e.g. "2D Vietnam Sub: 16:30, 21:30 | 2D Vietnam Dub: 15:50, 16:10", etc.).
+3. The booking URLs associated with the showtime slots.
+
+Output ONLY a JSON object of this structure, with no formatting or other markdown wrapping:
+{
+  "title": "Exact Title on Page",
+  "showtimes": "Format 1: Time 1, Time 2 | Format 2: Time 3...",
+  "bookingUrls": ["url1", "url2"]
+}
+
+Serialized Cinema Data:
+${JSON.stringify(serializedData, null, 2)}`;
+
+    console.log(`🤔 Asking LLM to extract showtimes for target movie: "${targetMovie}"`);
+    const llmResult = await ollama.generate({ model, prompt, format: "json" });
+    const parsedLlm = cleanAndParseJson(llmResult) as any;
+    if (parsedLlm && parsedLlm.title && parsedLlm.showtimes) {
+      console.log(`✨ LLM DOM showtime extraction succeeded: matched "${parsedLlm.title}" with showtimes: "${parsedLlm.showtimes}"`);
+      return JSON.stringify({
+        result: [{
+          title: parsedLlm.title,
+          showtimes: parsedLlm.showtimes,
+          bookingUrls: parsedLlm.bookingUrls || []
+        }]
+      });
+    }
+  } catch (err: any) {
+    console.warn(`⚠️ tryExtractShowtimesWithLLM failed: ${err.message}`);
+  }
+  return null;
 }

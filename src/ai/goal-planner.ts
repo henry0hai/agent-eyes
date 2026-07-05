@@ -48,6 +48,11 @@ export interface OutputSpec {
   needsDeepDive: boolean;
   /** True if the goal requires interactive SPA elements (select, filter, book, schedule). */
   requiresInteraction: boolean;
+  /** Optional structured extraction spec for complex data (showtime, news_article, product, etc.) */
+  extractionSpec?: {
+    template: "showtime" | "news_article" | "product" | "search_result" | "generic";
+    scopeHint?: string; // Optional CSS selector hint for scoping
+  };
 }
 
 export type Strategy =
@@ -171,6 +176,8 @@ export function heuristicOutputSpec(goal: string): OutputSpec {
   const format = detectFormat(goal);
   const axes = detectComparisonAxes(goal);
   const requiresInteraction = detectRequiresInteraction(goal);
+  const extractionTemplate = detectExtractionTemplate(goal);
+
   return {
     itemCount: detectItemCount(goal),
     format,
@@ -180,7 +187,39 @@ export function heuristicOutputSpec(goal: string): OutputSpec {
       axes.length >= 2 &&
       /features?|benchmarks?|specs?|pricing|performance/i.test(goal),
     requiresInteraction,
+    extractionSpec: extractionTemplate
+      ? { template: extractionTemplate }
+      : undefined,
   };
+}
+
+/** Detect the appropriate extraction template based on goal text. */
+export function detectExtractionTemplate(
+  goal: string,
+): "showtime" | "news_article" | "product" | "search_result" | "generic" | null {
+  const g = goal.toLowerCase();
+
+  // Showtime patterns
+  if (/showtime|schedule|booking?|mua\s*v[eê]|suất\s*chiếu|lịch|cinema|theatre|theater|showtimes/.test(g)) {
+    return "showtime";
+  }
+
+  // News patterns
+  if (/news|article|headline|story|journalist|publication|report|scoop/.test(g)) {
+    return "news_article";
+  }
+
+  // Product patterns
+  if (/product|price|buy|shop|store|review|specs?|features?|rating/.test(g)) {
+    return "product";
+  }
+
+  // Search result patterns
+  if (/search\s+results?|find\s+.*\s+results?|search\s+for|look\s+for/.test(g)) {
+    return "search_result";
+  }
+
+  return null;
 }
 
 /** Detect if the goal requires interactive SPA elements (scheduling, filtering, booking). */
@@ -199,6 +238,19 @@ function mergeOutputSpec(
 ): OutputSpec {
   const validFormats: OutputSpec["format"][] = ["list", "table", "summary", "auto"];
   const llmFormat = fromLlm?.format && validFormats.includes(fromLlm.format) ? fromLlm.format : null;
+
+  const validTemplates: Array<"showtime" | "news_article" | "product" | "search_result" | "generic"> = [
+    "showtime",
+    "news_article",
+    "product",
+    "search_result",
+    "generic",
+  ];
+  const llmTemplate =
+    fromLlm?.extractionSpec?.template && validTemplates.includes(fromLlm.extractionSpec.template)
+      ? fromLlm.extractionSpec.template
+      : fromHeuristic.extractionSpec?.template || null;
+
   return {
     itemCount:
       typeof fromLlm?.itemCount === "number" && fromLlm.itemCount > 0
@@ -215,6 +267,9 @@ function mergeOutputSpec(
       typeof fromLlm?.requiresInteraction === "boolean"
         ? fromLlm.requiresInteraction
         : fromHeuristic.requiresInteraction,
+    extractionSpec: llmTemplate
+      ? { template: llmTemplate, scopeHint: fromLlm?.extractionSpec?.scopeHint }
+      : fromHeuristic.extractionSpec,
   };
 }
 
@@ -412,9 +467,10 @@ IMPORTANT — LOCATION-FIRST SPA GOALS (location-first strategy):
 If strategy is "location-first" and entities has a specific cinema:
 MUST return EXACTLY 4 atomic sub-tasks in this order (adjust IDs to st1-st4):
   1. Navigate to the main cinema / locations index page (budget 2)
-  2. Locate and click/navigate to the dedicated cinema page for "${entities.cinemas[0] ?? "the specified cinema"}" (budget 3)
-  3. Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} on the cinema page (budget 4)
-  4. Find the movie "${entities.movies[0] ?? "the specified movie"}" in the listing and extract its showtimes (budget 6)
+  2. Locate and click/navigate to the dedicated cinema page for "${entities.cinemas[0] ?? "the specified cinema"}" (budget 4)
+  3. Select the date ${entities.dateRange ? `"${entities.dateRange}"` : "for the specified date range"} on the cinema page by clicking the date tab (budget 4)
+  4. Find the movie "${entities.movies[0] ?? "the specified movie"}" in the cinema page's schedule listing and extract ALL its showtimes (budget 6).
+     CRITICAL for sub-task 4: The cinema schedule page ALREADY shows showtimes for ALL movies after the date is selected. Do NOT navigate to the movie's detail page or click the movie title link. Instead, use browser_evaluate_js to search the current DOM for the movie by keyword and extract its time slots in place.
 
 
 IMPORTANT — NEWS / LISTING SHORTCUT:
@@ -611,6 +667,8 @@ function fallbackDecomposition(
 
   if (strategy === "location-first" && entities.cinemas.length > 0) {
     const cinema = entities.cinemas[0];
+    const movie = entities.movies[0] ?? "";
+    const dateLabel = entities.dateRange || "today";
     return [
       {
         id: "st1",
@@ -624,20 +682,29 @@ function fallbackDecomposition(
       {
         id: "st2",
         title: `Navigate to cinema "${cinema}"`,
-        intent: `Find the page for "${cinema}" cinema`,
-        successCriteria: `The browser is on the cinema page for "${cinema}"`,
+        intent: `Find the dedicated schedule page for "${cinema}" cinema and navigate there`,
+        successCriteria: `The browser is on the cinema schedule page for "${cinema}"`,
         suggestedTools: ["browser_navigate", "browser_interact", "browser_analyze_page"],
         stepBudget: 4,
         depends_on: ["st1"],
       },
       {
         id: "st3",
-        title: "Extract schedule",
-        intent: "Select the target movie/date and extract the showtime schedule",
-        successCriteria: "Showtime entries captured",
-        suggestedTools: ["browser_interact", "browser_evaluate_js", "browser_get_network_logs"],
-        stepBudget: 6,
+        title: `Select date "${dateLabel}"`,
+        intent: `Click the date tab for "${dateLabel}" on the cinema schedule page to load the schedule for that date`,
+        successCriteria: `The date "${dateLabel}" is selected and the schedule grid is refreshed with showtimes`,
+        suggestedTools: ["browser_interact", "browser_analyze_page", "browser_evaluate_js"],
+        stepBudget: 4,
         depends_on: ["st2"],
+      },
+      {
+        id: "st4",
+        title: `Extract showtimes for "${movie}"`,
+        intent: `The cinema schedule page uses AJAX to load showtimes dynamically. Use browser_get_network_logs to discover the API endpoint (e.g., /api/schedule/, /ajaxschedule/). Then use browser_evaluate_js to call that endpoint directly via fetch() and parse the JSON response for showtimes. This is much faster than DOM extraction on large pages. Fallback: if no API found, use browser_extract_structured with template="showtime".`,
+        successCriteria: `Showtimes for "${movie}" have been extracted as structured records (movie, format, time, bookingUrl) via API or DOM extraction`,
+        suggestedTools: ["browser_get_network_logs", "browser_evaluate_js", "browser_extract_structured"],
+        stepBudget: 10,
+        depends_on: ["st3"],
       },
     ];
   }

@@ -296,6 +296,165 @@ export function applyToolResult(args: ApplyToolResultArgs): ApplyToolResultOutco
       state.focusedContentChunkChars = 0;
       state.focusedContentChunkCount = 0;
       console.log(`📡 Retrieved ${logs.length} network log entries.`);
+    } else if (decision.action === "browser_evaluate_js") {
+      try {
+        const parsedResult = parsed.result ?? parsed;
+        const items = Array.isArray(parsedResult) ? parsedResult : (parsedResult ? [parsedResult] : []);
+        const factsAdded: string[] = [];
+        for (const item of items) {
+          if (item && (item.title || item.movie || item.name)) {
+            const title = item.title || item.movie || item.name;
+            const showtimes = item.showtimes || item.times || "";
+            
+            let showtimesStr = "";
+            let urlStr = "";
+
+            if (Array.isArray(showtimes)) {
+              if (showtimes.length > 0 && typeof showtimes[0] === "object" && showtimes[0] !== null) {
+                // It's an array of showtime objects (e.g. [{time: "10:30", href: "..."} or {showtime: "...", bookingUrl: "..."}])
+                const times: string[] = [];
+                const urls: string[] = [];
+                for (const t of showtimes) {
+                  const timeVal = t.time || t.showtime || t.text || "";
+                  const urlVal = t.href || t.url || t.bookingUrl || "";
+                  if (timeVal) times.push(String(timeVal));
+                  if (urlVal) urls.push(String(urlVal));
+                }
+                showtimesStr = times.join(", ");
+                urlStr = urls[0] || "";
+              } else {
+                showtimesStr = showtimes.join(", ");
+              }
+            } else {
+              showtimesStr = String(showtimes);
+            }
+
+            if (!urlStr) {
+              const urls = item.bookingUrls || item.urls || item.url || "";
+              urlStr = Array.isArray(urls) ? urls[0] : String(urls);
+            }
+
+            const fact = `Found: ${title} — showtimes: ${showtimesStr}${urlStr ? ` (${urlStr})` : ""}`;
+            if (!state.collectedData.includes(fact)) {
+              state.collectedData.push(fact);
+              factsAdded.push(fact);
+            }
+          }
+        }
+        if (factsAdded.length > 0) {
+          state.focusedContent = factsAdded.join("\n\n");
+          state.focusedContentSpilled = false;
+          state.focusedContentFile = "";
+          state.focusedContentChars = state.focusedContent.length;
+          state.focusedContentChunkChars = 0;
+          state.focusedContentChunkCount = 0;
+          console.log(`📥 Ingested ${factsAdded.length} showtime fact(s) from JavaScript execution.`);
+        }
+      } catch (e) {
+        // Ignore parsing errors
+      }
+
+    } else if (decision.action === "browser_extract_structured") {
+      // Handle structured extraction result (showtimes, news articles, products, etc.)
+      try {
+        const items = parsed.items || [];
+        const template = parsed.template || "generic";
+
+        if (items.length > 0) {
+          const factsAdded: string[] = [];
+
+          if (template === "showtime") {
+            // Showtime extraction: create Found facts for each record
+            let lastMovie = "";
+            for (const item of items) {
+              let movie = (item.movie || "").trim();
+              if (movie && movie.toLowerCase() !== "unknown") {
+                lastMovie = movie;
+              } else if (lastMovie) {
+                movie = lastMovie; // Forward-fill / carry over movie title
+              } else {
+                movie = "unknown";
+              }
+
+              if (movie && item.time) {
+                const format = item.format ? ` — ${item.format}` : "";
+                const cinema = item.cinemaName ? ` at ${item.cinemaName}` : "";
+                const bookingUrl = item.bookingUrl ? ` (${item.bookingUrl})` : "";
+                const fact = `Found: ${movie}${format} — ${item.time}${cinema}${bookingUrl}`;
+                if (!state.collectedData.includes(fact)) {
+                  state.collectedData.push(fact);
+                  factsAdded.push(fact);
+                }
+              }
+            }
+          } else if (template === "news_article") {
+            // News extraction
+            for (const item of items) {
+              if (item.headline) {
+                const author = item.author ? ` by ${item.author}` : "";
+                const date = item.date ? ` (${item.date})` : "";
+                const snippet = item.summary ? ` — ${item.summary.slice(0, 100)}` : "";
+                const url = item.url ? ` ${item.url}` : "";
+                const fact = `Found: ${item.headline}${author}${date}${snippet}${url}`;
+                if (!state.collectedData.includes(fact)) {
+                  state.collectedData.push(fact);
+                  factsAdded.push(fact);
+                }
+              }
+            }
+          } else if (template === "product") {
+            // Product extraction
+            for (const item of items) {
+              if (item.name) {
+                const price = item.price ? ` — ${item.price}` : "";
+                const rating = item.rating ? ` | Rating: ${item.rating}` : "";
+                const avail = item.availability ? ` | ${item.availability}` : "";
+                const fact = `Found: ${item.name}${price}${rating}${avail}`;
+                if (!state.collectedData.includes(fact)) {
+                  state.collectedData.push(fact);
+                  factsAdded.push(fact);
+                }
+              }
+            }
+          } else {
+            // Generic/search results
+            for (const item of items) {
+              if (item.title) {
+                const snippet = item.snippet ? ` — ${item.snippet.slice(0, 80)}` : "";
+                const url = item.url ? ` ${item.url}` : "";
+                const fact = `Found: ${item.title}${snippet}${url}`;
+                if (!state.collectedData.includes(fact)) {
+                  state.collectedData.push(fact);
+                  factsAdded.push(fact);
+                }
+              }
+            }
+          }
+
+          if (factsAdded.length > 0) {
+            state.focusedContent = factsAdded.join("\n\n");
+            state.focusedContentSpilled = false;
+            state.focusedContentFile = "";
+            state.focusedContentChars = state.focusedContent.length;
+            state.focusedContentChunkChars = 0;
+            state.focusedContentChunkCount = 0;
+            state.consecutiveExtractionFailures = 0;
+
+            // Store structured items for evidence gate
+            if (!state.structuredItems) {
+              state.structuredItems = {};
+            }
+            if (!state.structuredItems[template]) {
+              state.structuredItems[template] = [];
+            }
+            state.structuredItems[template] = items;
+
+            console.log(`📊 Extracted ${factsAdded.length} ${template} item(s) via structured extraction.`);
+          }
+        }
+      } catch (e) {
+        // Ignore parsing errors
+      }
     }
 
     // Compact result for history
@@ -330,6 +489,8 @@ export function formatResult(action: string, parsed: any): string {
       return `OCR analyzed: ${parsed.domChunksCount} chunks, OCR text length ${parsed.ocrText?.length || 0}`;
     case "browser_extract_section":
       return `Extracted ${(parsed.sections || []).length} sections, ${parsed.totalChars || 0} chars`;
+    case "browser_extract_structured":
+      return `Structured extraction: template=${parsed.template}, ${(parsed.items || []).length} items`;
     case "browser_get_content":
       return `Page content: ${parsed.content?.length || 0} chars`;
     case "browser_interact":

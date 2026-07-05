@@ -225,7 +225,112 @@ export function isCgvShowtimeDateMismatch(state: GeneralAgentState, goalText: st
   return false;
 }
 
+/**
+ * Check if we are on a schedule/booking page that already has date-filtered
+ * showtimes or event times rendered in the DOM. When true, the extraction
+ * sub-task should read the DOM in-place rather than navigating to a detail page.
+ *
+ * Generic: works for any cinema/venue/booking site by checking:
+ *   - The plan requires interactive scheduling (strategy or outputSpec signal)
+ *   - The page contains time-format patterns (HH:MM or "9 am" etc.)
+ *   - A date tab or time-filter interaction has occurred (from history/collectedData)
+ */
+export function isShowtimeExtractionReady(state: GeneralAgentState): boolean {
+  // Must be on a page that's part of a schedule/booking goal
+  const plan = state.plan;
+  const hasScheduleGoal =
+    plan?.strategy === "location-first" ||
+    plan?.strategy === "movie-first" ||
+    plan?.outputSpec?.requiresInteraction === true;
 
+  if (!hasScheduleGoal) return false;
+
+  // Page must show time patterns — either visible in focusedContent or
+  // collected data contains showtime evidence
+  const hasTimesOnPage =
+    /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) ||
+    /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent);
+
+  // Or collected data shows that we've already picked up schedule-related
+  // items from an analysis of this page
+  const hasScheduleEvidence = state.collectedData.some(
+    (f) =>
+      f.startsWith("Date tab:") ||
+      /booking\/tickets|showtime|session-time|schedule/i.test(f),
+  );
+
+  // We also need to confirm that the cinema/venue has been reached —
+  // check if the target cinema appears in the current URL or page content
+  const targetCinema = plan?.entities?.cinemas?.[0] as string | undefined;
+  const onTargetPage = targetCinema
+    ? containsTargetCinema(`${state.currentUrl} ${state.overallSummary}`, targetCinema)
+    : true; // No specific cinema required
+
+  return onTargetPage && (hasTimesOnPage || hasScheduleEvidence);
+}
+
+/**
+ * Detect when the LLM is about to navigate away from a schedule page
+ * during a showtime/schedule extraction sub-task. Returns true if:
+ *   - We are on a schedule page with data ready (isShowtimeExtractionReady)
+ *   - The active sub-task is about extracting/finding schedule data (not navigating)
+ *   - The LLM wants to click a detail-page link or browser_navigate to a different page
+ *
+ * Generic: detects navigation to detail pages by checking for common patterns
+ * (links ending in .html, movie/event slugs, external URLs) without hardcoding
+ * specific site selectors.
+ */
+export function isNavigateAwayDuringExtraction(
+  state: GeneralAgentState,
+  decision: { action: string; arguments?: any },
+  currentSubTaskText: string,
+): boolean {
+  if (!isShowtimeExtractionReady(state)) return false;
+
+  // Only guard during extraction sub-tasks (not navigation/selection sub-tasks)
+  const subTaskLower = currentSubTaskText.toLowerCase();
+  const isExtractionSubTask =
+    /extract|find.*(?:showtime|schedule|time)|list.*(?:showtime|schedule)|get.*(?:showtime|schedule)|collect.*(?:showtime|schedule)/.test(subTaskLower) &&
+    !/navigate|go\s+to|open.*page|search\s+for|select.*cinema|select.*date/.test(subTaskLower);
+
+  if (!isExtractionSubTask) return false;
+
+  const { action, arguments: args } = decision;
+
+  // Detect browser_navigate to a detail page (away from the schedule page)
+  if (action === "browser_navigate" && typeof args?.url === "string") {
+    const targetUrl = args.url as string;
+    // Navigation to a different page from the current schedule page
+    // Detail pages typically: end in .html, contain movie/film/event slugs
+    const isDetailPage =
+      /\.html(\?|#|$)/.test(targetUrl) ||
+      /\/movies?\/|\/film\/|\/phim\/|\/event\//.test(targetUrl);
+    // Also catch navigation to a completely different path on the same domain
+    try {
+      const current = new URL(state.currentUrl);
+      const target = new URL(targetUrl);
+      const sameDomain = current.hostname === target.hostname;
+      const differentPath = current.pathname !== target.pathname;
+      return sameDomain && differentPath && isDetailPage;
+    } catch {
+      return isDetailPage;
+    }
+  }
+
+  // Detect browser_interact(click) on a link that would navigate to a detail page
+  if (action === "browser_interact" && args?.action === "click" && typeof args?.target === "string") {
+    const target = args.target as string;
+    // Selectors that point to detail page links (href containing .html, movie slugs, etc.)
+    return (
+      /href.*\.html/i.test(target) ||
+      /a\[href\*=/i.test(target) ||
+      // Generic anchor selectors that pick a specific movie/item link on a listing page
+      /^a\.(movie|film|poster|product|item)/i.test(target.trim())
+    );
+  }
+
+  return false;
+}
 
 export function getShowtimeGoalStatus(
   state: GeneralAgentState,
@@ -288,13 +393,17 @@ export function getShowtimeGoalStatus(
   };
 }
 
+export const evidenceUrlContext = {
+  currentUrl: "",
+};
+
 /**
  * Pre-gate for chunked-builder: check if collected items look goal-relevant.
  * Prevents rendering junk items (footer links, menu text) when they lack
  * signals matching the goal (cinema names, showtimes, entities).
  */
 export function itemsLookRelevant(
-  items: Array<{ headline?: string; text?: string; url?: string }>,
+  items: Array<{ headline?: string; text?: string; snippet?: string; url?: string }>,
   goal: string,
   entities: any,
 ): boolean {
@@ -310,10 +419,10 @@ export function itemsLookRelevant(
   let showtimeSignalFound = false;
 
   for (const item of items) {
-    const itemText = `${item.headline || ""} ${item.text || ""}`.toLowerCase();
+    const itemText = `${item.headline || ""} ${item.text || ""} ${item.snippet || ""}`.toLowerCase();
 
     if (requiresMovie && entities.movies.length > 0) {
-      if (entities.movies.some((m: string) => itemText.includes(m.toLowerCase()))) {
+      if (entities.movies.some((m: string) => containsTargetMovie(itemText, m))) {
         movieSignalFound = true;
       }
     }
@@ -342,10 +451,12 @@ export function itemsLookRelevant(
     }
 
     const targetCinema = entities?.cinemas?.[0] as string | undefined;
-    const hasTargetCinemaItem = !targetCinema || items.some((item) => {
-      const itemText = `${item.headline || ""} ${item.text || ""} ${item.url || ""}`;
-      return containsTargetCinema(itemText, targetCinema);
-    });
+    const hasTargetCinemaItem = !targetCinema
+      || (evidenceUrlContext.currentUrl && containsTargetCinema(evidenceUrlContext.currentUrl, targetCinema))
+      || items.some((item) => {
+        const itemText = `${item.headline || ""} ${item.text || ""} ${item.url || ""}`;
+        return containsTargetCinema(itemText, targetCinema);
+      });
 
     const asksTomorrow = /tomorrow|ngày\s*mai/.test(goal.toLowerCase())
       || /tomorrow|ngày\s*mai/.test(String(entities?.dateRange ?? "").toLowerCase());
@@ -607,29 +718,61 @@ export function verifySubTaskEvidence(
   if (isShowtimeExtractionTask) {
     const targetMovie = entities?.movies?.[0] as string | undefined;
     const targetCinema = entities?.cinemas?.[0] as string | undefined;
-    const hasMovie = containsTargetMovie(strictEvidenceBlob, targetMovie);
-    let hasCinema = containsTargetCinema(strictEvidenceBlob, targetCinema);
-    if (hasCinema && isCgvShowtimeMismatch(state, targetCinema)) {
-      hasCinema = false;
+    const targetCity = entities?.cities?.[0] as string | undefined;
+
+    // FIRST CHECK: Structured items from browser_extract_structured tool
+    if (state.structuredItems?.showtime && state.structuredItems.showtime.length > 0) {
+      let foundValidRecord = false;
+
+      for (const record of state.structuredItems.showtime) {
+        // Check if this record matches the target criteria
+        const movieMatches = !targetMovie || containsTargetMovie(record.movie?.toLowerCase() || "", targetMovie);
+        const cinemaMatches = !targetCinema ||
+          containsTargetCinema(record.cinemaName?.toLowerCase() || "", targetCinema) ||
+          (record.bookingUrl && record.bookingUrl.includes("/site/")); // CGV-specific: check URL
+        const timeValid = record.time && /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(record.time);
+
+        if (movieMatches && cinemaMatches && timeValid) {
+          foundValidRecord = true;
+          break;
+        }
+      }
+
+      if (foundValidRecord) {
+        return { ok: true };
+      }
     }
-    let hasDate = hasRequestedTomorrowSignal(strictEvidenceBlob, entities, state.plan?.sanitizedGoal ?? "");
-    if (hasDate && isCgvShowtimeDateMismatch(state, state.plan?.sanitizedGoal ?? "")) {
-      hasDate = false;
+
+    // FALLBACK: Text/regex blob check (existing logic)
+    // For final extraction, the movie and times must be present in the collected data
+    const collectedBlob = stripDiacritics(
+      `${extractFoundItems(state.collectedData).map(it => `${it.headline || ""} ${it.snippet || ""} ${it.url || ""}`).join("\n")}\n${state.collectedData.join("\n")}`.toLowerCase()
+    );
+
+    const hasMovieInCollected = containsTargetMovie(collectedBlob, targetMovie);
+    let hasCinemaInCollected = containsTargetCinema(collectedBlob, targetCinema);
+    if (hasCinemaInCollected && isCgvShowtimeMismatch(state, targetCinema)) {
+      hasCinemaInCollected = false;
     }
-    let hasTimes = false;
+    let hasDateInCollected = hasRequestedTomorrowSignal(collectedBlob, entities, state.plan?.sanitizedGoal ?? "");
+    if (hasDateInCollected && isCgvShowtimeDateMismatch(state, state.plan?.sanitizedGoal ?? "")) {
+      hasDateInCollected = false;
+    }
+
+    let hasTimesInCollected = false;
     if (/cgv\.vn/.test(state.currentUrl || "")) {
-      const hasTimesOnCurrentPage = /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(state.focusedContent) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(state.focusedContent);
       const foundItems = extractFoundItems(state.collectedData);
       const showtimeUrls = foundItems
         .map((it) => it.url || "")
         .filter((url) => url.includes("booking/tickets/site/"));
-      hasTimes = hasTimesOnCurrentPage || showtimeUrls.length > 0;
+      hasTimesInCollected = showtimeUrls.length > 0 || /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(collectedBlob) || /\b\d{1,2}\s*(?:am|pm)\b/i.test(collectedBlob);
     } else {
-      hasTimes =
-        /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(strictEvidenceBlob) ||
-        /\b\d{1,2}\s*(?:am|pm)\b/i.test(strictEvidenceBlob);
+      hasTimesInCollected =
+        /\b([01]?\d|2[0-3]):[0-5]\d\b/.test(collectedBlob) ||
+        /\b\d{1,2}\s*(?:am|pm)\b/i.test(collectedBlob);
     }
-    if (!(hasMovie && hasCinema && hasDate && hasTimes)) {
+
+    if (!(hasMovieInCollected && hasCinemaInCollected && hasDateInCollected && hasTimesInCollected)) {
       return {
         ok: false,
         reason:

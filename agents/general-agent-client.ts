@@ -16,11 +16,13 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  evidenceUrlContext,
   extractFirstWatchUrlFromFocusedContent,
   getRememberedBookingButtonSelector,
   getShowtimeGoalStatus,
   hasVideoMetricsEvidence,
   isModalOrBookingSubTaskText,
+  isNavigateAwayDuringExtraction,
   isOverlyGenericClickTarget,
   isVideoMetricsGoal,
   verifySubTaskEvidence,
@@ -34,7 +36,10 @@ import {
   attemptNewsListingRecovery,
   pickBestSerpResultUrl,
   tryClickByCinemaTextRecovery,
+  tryExtractShowtimesWithLLM,
   tryForceNavigateFromSerp,
+  tryGoogleSearchDisambiguation,
+  tryResolveMovieTitleMatch,
   tryStuckLLMRecovery,
   tryWidgetActionRecovery,
 } from "../src/ai/agent-recovery.js";
@@ -146,6 +151,7 @@ async function runAgent() {
     consecutiveExtractionFailures: 0,
     consecutiveClickFailures: 0,
     consecutiveEmptyArgFailures: 0,
+    extractStructuredTimeoutCount: 0,
     lastActionSignature: "",
     forcedReanalyzeUrl: "",
     analyzedUrls: new Set<string>(),
@@ -161,6 +167,7 @@ async function runAgent() {
     skill: null,
     evaluationRetried: false,
     newsListingRecoveryCount: 0,
+    networkLogsCalledInSubtask: false, // Track if browser_get_network_logs was called for extraction sub-task
   };
 
   // ---------------------------------------------------------------------------
@@ -430,6 +437,7 @@ async function runAgent() {
               state.currentSubTaskIndex++;
               state.subTaskStepCount = 0;
               state.subTaskFailureCount = 0;
+              state.networkLogsCalledInSubtask = false; // Reset for next sub-task
             }
             state.history.push({
               step,
@@ -764,6 +772,50 @@ async function runAgent() {
         }
       }
 
+      // --- Guard: navigate-away during schedule extraction ---
+      // The LLM sometimes clicks a detail-page link on a schedule/listing page,
+      // which navigates AWAY from the schedule data. Detect this and rewrite
+      // the decision to an in-place DOM extraction.
+      {
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""}`;
+        if (isNavigateAwayDuringExtraction(state, decision, subTaskText)) {
+          // Extract the best search keyword from plan entities
+          const entities = state.plan?.entities;
+          const targetName = String(
+            entities?.movies?.[0] ?? entities?.otherTargets?.[0] ?? "",
+          ).toLowerCase();
+          const searchKeyword = targetName
+            ? targetName.split(/\s+/).filter(w => w.length > 2)[0] || targetName.slice(0, 10)
+            : "";
+          console.warn(
+            `⚠️ Navigate-away guard: Blocked ${decision.action} (would leave schedule page). Rewriting to browser_evaluate_js DOM extraction${searchKeyword ? ` for "${searchKeyword}"` : ""}.`,
+          );
+          // Generic DOM search: find listing rows/sections, match by keyword,
+          // extract time/link data. Works across different site structures.
+          const kwFilter = searchKeyword
+            ? `.find(e => e.textContent.toLowerCase().includes('${searchKeyword}'))`
+            : `[0]`;
+          decision = {
+            reasoning: `Schedule page navigate-away blocked. Extracting schedule data from the current page DOM instead of navigating to a detail page.`,
+            action: "browser_evaluate_js",
+            arguments: {
+              script:
+                `return (() => {` +
+                ` const rows = Array.from(document.querySelectorAll('section, article, [class*="item"], [class*="movie"], [class*="film"], [class*="event"], [class*="show"], li'));` +
+                ` const hit = rows${kwFilter};` +
+                ` if (!hit) return { found: false, allItems: rows.slice(0,15).map(e => (e.querySelector('h1,h2,h3,h4,a') || e).textContent.trim().slice(0,80)) };` +
+                ` const links = Array.from(hit.querySelectorAll('a[href*="booking"],a[href*="tickets"],a[href*="seq"],a[href*="schedule"],.time,.showtime,.session-time,[class*="time"]'));` +
+                ` const times = links.map(e => ({ text: e.textContent.trim(), href: e.getAttribute('href') || '' }));` +
+                ` const title = (hit.querySelector('h1,h2,h3,h4,a') || hit).textContent.trim().slice(0,120);` +
+                ` return { found: true, title, times, count: times.length };` +
+                ` })()`,
+            },
+          };
+        }
+      }
+
+
       // --- Execute tool ---
       const validTools = [
         "browser_navigate",
@@ -775,6 +827,7 @@ async function runAgent() {
         "browser_analyze_page",
         "browser_ocr_chunk",
         "browser_extract_section",
+        "browser_extract_structured",
         "browser_get_network_logs",
         "complete"
       ];
@@ -941,13 +994,114 @@ async function runAgent() {
         // Reset counter on any well-formed tool call.
         state.consecutiveEmptyArgFailures = 0;
 
-        console.log(`📞 Calling ${decision.action}...`);
-        // browser_analyze_page involves many LLM calls — give it up to 10 minutes
-        const toolTimeout = decision.action === "browser_analyze_page" ? 600_000 : 60_000;
-        try {
-          resultText = await callTool(client, decision.action, decision.arguments || {}, toolTimeout);
-        } catch (err: any) {
-          resultText = `Tool error: ${err.message}`;
+        // PRE-CALL GUARD: block browser_extract_structured if it has already timed out
+        // This prevents wasting 60 seconds on a repeat timeout call
+        if (decision.action === "browser_extract_structured" && state.extractStructuredTimeoutCount > 0) {
+          resultText = `Error: browser_extract_structured blocked after ${state.extractStructuredTimeoutCount} timeout(s). The page is too large for LLM extraction. Use browser_get_network_logs to discover the schedule API endpoint, then call it via browser_evaluate_js fetch() instead.`;
+          console.log(`🚫 Pre-call guard: ${resultText.slice(0, 120)}`);
+        } else {
+          console.log(`📞 Calling ${decision.action}...`);
+          // browser_analyze_page involves many LLM calls — give it up to 10 minutes
+          const toolTimeout = decision.action === "browser_analyze_page" ? 600_000 : 60_000;
+          try {
+            resultText = await callTool(client, decision.action, decision.arguments || {}, toolTimeout);
+          } catch (err: any) {
+            resultText = `Tool error: ${err.message}`;
+          }
+          // callTool never throws — detect timeout from the returned result string
+          if (decision.action === "browser_extract_structured" && resultText.includes("timed out")) {
+            state.extractStructuredTimeoutCount++;
+            console.log(`⏱️ browser_extract_structured timeout #${state.extractStructuredTimeoutCount}. Further calls will be blocked.`);
+          }
+
+          // Track when browser_get_network_logs is called during extraction
+          if (decision.action === "browser_get_network_logs") {
+            const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+            const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""}`.toLowerCase();
+            const isExtractionSubTask =
+              /extract|find.*(?:showtime|schedule|time)|list.*(?:showtime|schedule)|get.*(?:showtime|schedule)|collect.*(?:showtime|schedule)/.test(subTaskText) &&
+              !/navigate|go\s+to|open.*page/.test(subTaskText);
+            if (isExtractionSubTask) {
+              state.networkLogsCalledInSubtask = true;
+              console.log(`📡 Marked: browser_get_network_logs called during extraction sub-task`);
+            }
+          }
+        }
+      }
+
+      // --- ENFORCEMENT GUARD: browser_evaluate_js requires browser_get_network_logs first on extraction ---
+      // On cinema/booking schedule pages, the CRITICAL RULE requires API discovery before DOM extraction.
+      // Block browser_evaluate_js for extraction sub-tasks until browser_get_network_logs has been called.
+      if (decision.action === "browser_evaluate_js") {
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""}`.toLowerCase();
+        const isExtractionSubTask =
+          /extract|find.*(?:showtime|schedule|time)|list.*(?:showtime|schedule)|get.*(?:showtime|schedule)|collect.*(?:showtime|schedule)/.test(subTaskText) &&
+          !/navigate|go\s+to|open.*page|cinema|theatre/.test(subTaskText);
+
+        if (isExtractionSubTask && !state.networkLogsCalledInSubtask) {
+          resultText = `Error: browser_evaluate_js blocked until browser_get_network_logs is called first. CRITICAL RULE: On extraction sub-tasks, you MUST call browser_get_network_logs first to discover the API endpoint. Only if no API is found, then try extraction.`;
+          console.log(`🚫 Enforcement guard: blocking browser_evaluate_js until network logs are checked (${resultText.slice(0, 120)}...)`);
+          state.history.push({ step, action: decision.action, result: resultText });
+          console.log(`📥 Result: ${resultText.slice(0, 160)}...`);
+          await captureDebugScreenshot(client, step, decision.action);
+          continue;
+        }
+      }
+
+      // --- Deterministic network-log → fetch() follow-up for schedule pages ---
+      // When browser_get_network_logs returns API entries during an extraction subtask,
+      // automatically execute a fetch() to retrieve the data — don't leave it to the LLM.
+      if (decision.action === "browser_get_network_logs") {
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""}`.toLowerCase();
+        const isExtractionSubTask =
+          /extract|find.*(?:showtime|schedule|time)|list.*(?:showtime|schedule)|get.*(?:showtime|schedule)/.test(subTaskText);
+        if (isExtractionSubTask) {
+          try {
+            const logsPayload = JSON.parse(resultText);
+            const logs: Array<{ url: string; method: string; resourceType: string }> = logsPayload?.logs ?? [];
+            // Look for schedule/AJAX API endpoints
+            const scheduleLog = logs.find((log) =>
+              /ajax|schedule|showtime|cinema|film|movie|booking|ticket/i.test(log.url) &&
+              (log.resourceType === "xhr" || log.resourceType === "fetch")
+            );
+            if (scheduleLog) {
+              console.log(`🔌 Deterministic follow-up: found API endpoint in network logs: ${scheduleLog.url}`);
+              const targetMovie = state.plan?.entities?.movies?.[0] ?? "";
+              const fetchScript = `
+                const response = await fetch(${JSON.stringify(scheduleLog.url)});
+                const ct = response.headers.get('content-type') || '';
+                let data;
+                if (ct.includes('json')) {
+                  data = await response.json();
+                } else {
+                  data = await response.text();
+                }
+                // Filter for movie if it's an array
+                if (Array.isArray(data)) {
+                  const keyword = ${JSON.stringify(targetMovie.toLowerCase())};
+                  const filtered = keyword ? data.filter(item => JSON.stringify(item).toLowerCase().includes(keyword)).slice(0, 20) : data.slice(0, 20);
+                  return { source: ${JSON.stringify(scheduleLog.url)}, count: data.length, results: filtered };
+                }
+                // If it's an object, return it directly (truncated)
+                if (typeof data === 'object' && data !== null) {
+                  const str = JSON.stringify(data).slice(0, 4000);
+                  return { source: ${JSON.stringify(scheduleLog.url)}, data: JSON.parse(str) };
+                }
+                return { source: ${JSON.stringify(scheduleLog.url)}, text: String(data).slice(0, 2000) };
+              `;
+              const fetchResult = await callTool(client, "browser_evaluate_js", { script: fetchScript.trim(), restricted: false, unsafe: true }, 30_000);
+              if (!fetchResult.startsWith("Error:")) {
+                resultText = fetchResult;
+                console.log(`✅ Deterministic API fetch succeeded (${fetchResult.length} chars)`);
+              } else {
+                console.warn(`⚠️ Deterministic fetch failed: ${fetchResult.slice(0, 100)}`);
+              }
+            }
+          } catch {
+            // ignore parse errors
+          }
         }
       }
 
@@ -961,11 +1115,13 @@ async function runAgent() {
       // diacritic normalisation) before continuing.
       if (decision.action === "browser_evaluate_js") {
         const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
-        const subTaskText = `${currentSubTask?.title ?? ""} ${currentSubTask?.intent ?? ""} ${currentSubTask?.successCriteria ?? ""}`.toLowerCase();
+        const subTaskText = currentSubTask
+          ? `${currentSubTask.title} ${currentSubTask.intent ?? ""} ${currentSubTask.successCriteria ?? ""}`.toLowerCase()
+          : (state.plan?.sanitizedGoal ?? goal).toLowerCase();
         const isCinemaSelectionTask =
           (/cinema|theatre|theater|site|rạp|rap|tan\s*phu/.test(subTaskText) ||
-           (state.plan?.strategy === "movie-first" &&
-            state.currentSubTaskIndex >= (state.plan?.subTasks.length ?? 0) - 2)) &&
+            (state.plan?.strategy === "movie-first" &&
+              state.currentSubTaskIndex >= (state.plan?.subTasks.length ?? 0) - 2)) &&
           !/extract|list|showtime|timetable/i.test(subTaskText);
         let jsFailedOrEmpty = false;
         if (resultText.startsWith("Error:") || resultText.startsWith("Tool error:")) {
@@ -990,12 +1146,191 @@ async function runAgent() {
         }
       }
 
+      // --- Showtime/schedule extraction empty-result recovery ---
+      if (decision.action === "browser_evaluate_js") {
+        const currentSubTask = state.plan?.subTasks[state.currentSubTaskIndex];
+        const subTaskText = currentSubTask
+          ? `${currentSubTask.title} ${currentSubTask.intent ?? ""}`.toLowerCase()
+          : (state.plan?.sanitizedGoal ?? goal).toLowerCase();
+        const isExtractionSubTask =
+          /extract|find.*(?:showtime|schedule|time)|list.*(?:showtime|schedule)|get.*(?:showtime|schedule)|collect.*(?:showtime|schedule)/.test(subTaskText) &&
+          !/navigate|go\s+to|open.*page/.test(subTaskText);
+
+        if (isExtractionSubTask) {
+          let isEmpty = false;
+          if (resultText.startsWith("Error:") || resultText.startsWith("Tool error:")) {
+            isEmpty = true;
+          } else {
+            try {
+              const p = JSON.parse(resultText);
+              const res = p.result;
+              if (
+                res === null ||
+                res === undefined ||
+                (Array.isArray(res) && res.length === 0) ||
+                (typeof res === "object" && Object.keys(res).length === 0) ||
+                res === ""
+              ) {
+                isEmpty = true;
+              }
+            } catch {
+              isEmpty = true;
+            }
+          }
+
+          if (isEmpty) {
+            const targetMovie = state.plan?.entities?.movies?.[0];
+            let resolvedTitle: string | null = null;
+            if (targetMovie) {
+              resolvedTitle = await tryResolveMovieTitleMatch(client, state, targetMovie, model, ollama);
+              if (resolvedTitle && resolvedTitle.toLowerCase() !== targetMovie.toLowerCase()) {
+                const scriptToRun = decision.arguments.script as string;
+                const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const targetMovieRegex = new RegExp(escapeRegex(targetMovie), 'gi');
+                if (targetMovieRegex.test(scriptToRun)) {
+                  const rewrittenScript = scriptToRun.replace(targetMovieRegex, resolvedTitle);
+                  console.log(`🔄 Automatically retrying showtime query with resolved/translated title: "${resolvedTitle}"`);
+                  try {
+                    const retryResult = await callTool(client, "browser_evaluate_js", { script: rewrittenScript }, 20000);
+                    if (!retryResult.startsWith("Error:")) {
+                      const p = JSON.parse(retryResult);
+                      const res = p.result;
+                      if (res !== null && res !== undefined && !(Array.isArray(res) && res.length === 0) && !(typeof res === "object" && Object.keys(res).length === 0) && res !== "") {
+                        isEmpty = false;
+                        resultText = retryResult;
+                        console.log("✨ Successfully recovered showtimes using resolved title.");
+                      }
+                    }
+                  } catch (e: any) {
+                    console.warn(`⚠️ Retry showtime query failed: ${e.message}`);
+                  }
+                }
+              }
+            }
+
+            if (isEmpty) {
+              const titleToUse = resolvedTitle || targetMovie;
+              if (titleToUse) {
+                // --- Targeted DOM extractor (tries known CGV + generic cinema selectors before LLM) ---
+                const keyword = (resolvedTitle || targetMovie || "").toLowerCase();
+                const targetedScript = `
+                  return (() => {
+                    // CGV-specific: .products-grid-movie .item contains movie+showtimes
+                    const containers = Array.from(document.querySelectorAll(
+                      '.products-grid-movie .item, .film-item, .film-list, .film-list > li, .schedule-item, .movie-schedule-row'
+                    ));
+                    const results = [];
+                    for (const c of containers) {
+                      const titleEl = c.querySelector('h3, h4, .film-title, .film-name, .movie-title, .product-name');
+                      if (!titleEl) continue;
+                      const titleText = titleEl.textContent.trim();
+                      if (!titleText.toLowerCase().includes(${JSON.stringify(keyword)})) continue;
+                      // Get showtimes: CGV uses .tab-showtime li a, fallback to time elements and any HH:MM links
+                      const timeEls = c.querySelectorAll('.tab-showtime li a, .film-showtimes a, time, a[href*="booking"], a[href*="ticket"]');
+                      const times = Array.from(timeEls).map(a => ({
+                        time: (a.textContent || a.getAttribute('datetime') || '').trim(),
+                        href: a.getAttribute('href') || ''
+                      })).filter(t => /[0-9]{1,2}:[0-9]{2}/.test(t.time) || t.href.includes('booking'));
+                      if (times.length > 0) {
+                        results.push({ title: titleText, times: times.slice(0, 20) });
+                      }
+                    }
+                    return results;
+                  })()
+                `;
+                const targetedResult = await callTool(client, "browser_evaluate_js", { script: targetedScript.trim() }, 15_000);
+                if (!targetedResult.startsWith("Error:")) {
+                  try {
+                    const p = JSON.parse(targetedResult);
+                    const res = p?.result;
+                    if (Array.isArray(res) && res.length > 0) {
+                      isEmpty = false;
+                      resultText = targetedResult;
+                      console.log(`✨ Targeted DOM extractor found ${res.length} movie schedule(s).`);
+                    }
+                  } catch { /* continue */ }
+                }
+
+                if (isEmpty) {
+                  const fallbackExtractResult = await tryExtractShowtimesWithLLM(client, titleToUse, model, ollama);
+                  if (fallbackExtractResult) {
+                    isEmpty = false;
+                    resultText = fallbackExtractResult;
+                  }
+                }
+              }
+            }
+
+            if (isEmpty) {
+              const targetCinema = state.plan?.entities?.cinemas?.[0];
+              if (targetMovie && targetCinema) {
+                const disambiguation = await tryGoogleSearchDisambiguation(client, state, targetMovie, targetCinema);
+                if (disambiguation.redirectedUrl) {
+                  isEmpty = false;
+                  resultText = JSON.stringify({
+                    url: disambiguation.redirectedUrl,
+                    result: [],
+                    message: `Could not find "${targetMovie}" at the current location. Google search suggested this URL instead: ${disambiguation.redirectedUrl}. The browser has been navigated there. On the next turn, analyze the page to find showtimes.`,
+                  });
+                }
+              }
+            }
+          }
+
+          if (isEmpty) {
+            console.warn("⚠️ Showtime extraction JS returned empty/failed. Running generic DOM fallback scraper...");
+            try {
+              const fallbackScript =
+                `return (() => {` +
+                ` const titles = Array.from(document.querySelectorAll('h1, h2, h3, h4, .movie-title, .film-title, .film-name, .product-name, [class*="title"], a'))` +
+                `   .map(e => e.textContent.trim())` +
+                `   .filter(t => t.length > 5 && t.length < 100)` +
+                `   .slice(0, 30);` +
+                ` const uniqueTitles = [...new Set(titles)];` +
+                // Query <time> elements (HTML5) AND CGV-specific .tab-showtime selectors
+                ` const timeEls = document.querySelectorAll('time, .tab-showtime li a, .film-showtimes a, .showtime a, .session-time a, [class*="showtime"] a, [class*="time"] a, a[href*="booking"], a[href*="ticket"]');` +
+                ` const times = Array.from(timeEls)` +
+                `   .map(e => ({ text: (e.textContent||e.getAttribute('datetime')||'').trim(), href: e.getAttribute('href')||'' }))` +
+                `   .filter(t => t.text.length > 0 && t.text.length < 20)` +
+                `   .slice(0, 40);` +
+                ` return {` +
+                `   visibleTitles: uniqueTitles,` +
+                `   visibleTimes: times` +
+                ` };` +
+                `})()`;
+              const fallbackResult = await callTool(client, "browser_evaluate_js", { script: fallbackScript }, 20000);
+              const parsedFallback = JSON.parse(fallbackResult);
+              const recoveryData = parsedFallback.result || {};
+              const visibleTitles = recoveryData.visibleTitles || [];
+              const visibleTimes = recoveryData.visibleTimes || [];
+
+              // Update focusedContent so the LLM gets the full visible listing
+              state.focusedContent =
+                `Generic page dump (because your JS query returned empty/failed):\n` +
+                `Visible titles/items on page:\n` +
+                visibleTitles.map((t: string) => `- ${t}`).join("\n") +
+                `\n\nVisible times/slots on page:\n` +
+                visibleTimes.join(", ");
+
+              resultText = JSON.stringify({
+                originalResult: resultText.startsWith("{") ? JSON.parse(resultText) : resultText,
+                message: "No matches found with your selectors. Current page dump contains these visible titles: " + visibleTitles.join(", "),
+              });
+            } catch (fallbackErr: any) {
+              console.warn(`⚠️ Fallback scraper failed: ${fallbackErr.message}`);
+            }
+          }
+        }
+      }
+
+
       // --- Parse results and update state ---
       // The giant per-tool parse+state-mutation switch lives in
       // src/ai/agent-tool-result-handlers.ts. It returns a compact
       // resultText suitable for the history + a toolSucceeded flag used
       // by the sub-task advance logic below.
       ({ toolSucceeded, resultText } = applyToolResult({ state, decision, resultText, skillManager, goal }));
+      evidenceUrlContext.currentUrl = state.currentUrl;
 
       console.log(`📥 Result: ${resultText.slice(0, 120)}...`);
       const finalSignature = `${decision.action}:${JSON.stringify(decision.arguments || {})}`;
@@ -1030,6 +1365,7 @@ async function runAgent() {
               state.currentSubTaskIndex++;
               state.subTaskStepCount = 0;
               state.subTaskFailureCount = 0;
+              state.networkLogsCalledInSubtask = false; // Reset for next sub-task
               if (!state.collectedData.includes(subtaskResult) && subtaskResult !== "completed") {
                 state.collectedData.push(`✅ ${currentSubTask.title}: ${subtaskResult}`);
               }
@@ -1124,6 +1460,7 @@ async function runAgent() {
           state.currentSubTaskIndex++;
           state.subTaskStepCount = 0;
           state.subTaskFailureCount = 0;
+          state.networkLogsCalledInSubtask = false; // Reset for next sub-task
           if (!state.collectedData.includes(subtaskResult) && subtaskResult !== "completed") {
             state.collectedData.push(`✅ ${currentSubTask.title}: ${subtaskResult}`);
           }

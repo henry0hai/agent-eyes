@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
 import { config } from "../config.js";
+import { isShowtimeExtractionReady } from "./agent-evidence.js";
+import { isNewsCollectionGoal } from "./general-agent-state.js";
 import type { GeneralAgentState } from "./general-agent-state.js";
 
 export function extractGoalKeywords(goal: string): string[] {
@@ -170,6 +172,20 @@ export function buildPrompt(
       .slice(state.currentSubTaskIndex + 1)
       .map((st, i) => `  ${state.currentSubTaskIndex + i + 2}. ⏳ ${st.title}`)
       .join("\n");
+    // Detect if we're on a cinema schedule page during an extraction sub-task.
+    // Inject a prominent warning to prevent the LLM from navigating away to a movie detail page.
+    const subTaskLower = `${subTask.title} ${subTask.intent}`.toLowerCase();
+    const isShowtimeExtractSubTask =
+      /extract|find.*showtime|list.*showtime|showtime.*list|get.*showtime|collect.*showtime/.test(subTaskLower) &&
+      !/navigate|go\s+to|open.*page/.test(subTaskLower);
+    const onCinemaSchedulePage = isShowtimeExtractionReady(state);
+    const cinemaPageWarning =
+      isShowtimeExtractSubTask && onCinemaSchedulePage
+        ? `
+⚠ CINEMA PAGE WARNING: You are currently on a cinema schedule page (${state.currentUrl}). This page ALREADY contains the showtimes for ALL movies. DO NOT click any movie title link or navigate to a movie detail page — doing so will lose all schedule data. Instead, use browser_evaluate_js to find the target movie in the DOM by keyword and extract its showtimes directly from this page.
+`
+        : "";
+
     subTaskBlock = `
 == GOAL PLAN ==
 Strategy: ${state.plan.strategy} — ${state.plan.strategyRationale}
@@ -182,8 +198,14 @@ Success criteria: ${subTask.successCriteria}
 Suggested tools: ${subTask.suggestedTools.join(", ")}
 Step budget remaining: ${remaining > 0 ? remaining : "⚠ OVER BUDGET — wrap up or advance"}
 ${completedTitles ? `\nCompleted:\n${completedTitles}` : ""}
-${pendingTitles ? `Upcoming:\n${pendingTitles}` : ""}
-${isFinalSummarizeStep ? `\n⚠ FINAL STEP: You MUST call complete NOW with a real, detailed answer built from the \"Collected Data So Far\" section above (${state.collectedData.length} items collected). Do NOT write placeholder text like \"will be generated here\" — write the ACTUAL content the user asked for. The answer field MUST include EVERY item from the collected data (all ${state.collectedData.length}), each with its headline + brief description + Source URL. Do NOT stop after 3 or 5 — list ALL of them.` : `\nWhen this sub-task is complete, add "advance_subtask": true to your JSON (optionally "subtask_result": "summary").`}
+${pendingTitles ? `Upcoming:\n${pendingTitles}` : ""}${cinemaPageWarning}
+${
+  isFinalSummarizeStep
+    ? isNewsCollectionGoal(state.plan?.sanitizedGoal || goal)
+      ? `\n⚠ FINAL STEP: You MUST call complete NOW with a real, detailed answer built from the \"Collected Data So Far\" section above (${state.collectedData.length} items collected). Do NOT write placeholder text like \"will be generated here\" — write the ACTUAL content the user asked for. The answer field MUST include EVERY item from the collected data (all ${state.collectedData.length}), each with its headline + brief description + Source URL. Do NOT stop after 3 or 5 — list ALL of them.`
+      : `\n⚠ FINAL STEP: You have reached the final sub-task. If you have collected the specific information requested by the goal, call complete now with a direct, detailed answer containing the requested details (with direct source URLs where available). Do NOT include internal logs, navigation steps, mapping selectors, or unrelated items in your final answer.`
+    : `\nWhen this sub-task is complete, add "advance_subtask": true to your JSON (optionally "subtask_result": "summary").`
+}
 `;
   }
 
