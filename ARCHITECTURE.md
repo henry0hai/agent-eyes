@@ -19,6 +19,7 @@ Agent Eyes is an MCP server that combines Playwright browser automation with LLM
 │  │  • browser_navigate    • browser_screenshot          │   │
 │  │  • browser_get_content • browser_interact            │   │
 │  │  • browser_search      • browser_evaluate_js         │   │
+│  │  • browser_extract_structured (template-based)       │   │
 │  │  • ai_orchestrate_workflow (orchestrator)            │   │
 │  └──────────────────────────────────────────────────────┘   │
 │           ▲              │              ▲                   │
@@ -85,7 +86,13 @@ Entry points for all MCP tool calls. Each tool is independent but may share cont
 - `browser_interact.ts` — Click, fill, hover elements
 - `browser_screenshot.ts` — Capture page with smart waits
 - `browser_evaluate_js.ts` — Execute custom JavaScript
+- `browser_analyze_page.ts` — LLM page analysis with skill cache
+- `browser_extract_section.ts` — Token-efficient targeted extraction
+- `browser_extract_structured.ts` — Template-based structured extraction (showtime, news_article, product, search_result, generic)
+- `browser_ocr_chunk.ts` — Visual OCR fallback for selector-weak pages
+- `browser_get_network_logs.ts` — Capture AJAX/network request logs
 - `ai_orchestrator.ts` — High-level task runner (uses other tools)
+- `ai_plan_goal.ts` — Pre-flight goal planner
 
 **Pattern**:
 

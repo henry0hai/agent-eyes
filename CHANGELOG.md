@@ -7,24 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Refactor Notes
+## [1.1.4] - 2026-07-06
 
-- Renamed the runnable scripts folder to `agents/`.
-- Moved the reusable MCP client into `src/ai/mcp-client.ts` and extracted shared JSON parsing and loop-signature helpers into `src/utils/json-parse.ts` and `src/ai/agent-loop-utils.ts`.
-- Decomposed the flagship `agents/general-agent-client.ts` script from ~2,970 to ~1,130 lines (−62%) by moving cohesive helpers into dedicated modules under `src/ai/`:
-  - `agent-system-prompt.ts` — the SYSTEM_PROMPT template.
-  - `agent-mcp-call.ts` — the shared `callTool` MCP wrapper.
-  - `agent-evidence.ts` — evidence and goal-signal helpers (`stripDiacritics`, `containsTargetCinema`, `verifySubTaskEvidence`, `getShowtimeGoalStatus`, `isVideoMetricsGoal`, remembered-selector lookups, etc.).
-  - `agent-prompt-builder.ts` — keyword scoring and prompt construction (`extractGoalKeywords`, `scoreInteractiveElement`, `buildFocusedContentForPrompt`, `buildPrompt`).
-  - `agent-recovery.ts` — SERP escape, widget/cinema-text click, stuck-LLM synthesis, and news-listing retry strategies.
-  - `agent-final-step.ts` — chunked-answer + deep-research shortcuts for the terminal sub-task (`tryBuildFinalStepShortcut`).
-  - `agent-tool-result-handlers.ts` — the per-tool `parsed → state` switch that updates focused content, page type, collected facts, and interactive-widget selectors after every MCP call (`applyToolResult`, `formatResult`).
-  - `agent-post-eval.ts` — post-run heuristic evaluation, self-correction retry, run-log write, and skill URL-pattern learning (`runPostRunEvaluation`).
-  - The main script now focuses on setup, the primary `runAgent()` step loop with its guard rails, and glue between the extracted modules; behaviour is unchanged.
+### Added
+
+- **Structured Data Extraction Tool (`browser_extract_structured`)**
+  - New MCP tool in `src/tools/browser-extract-structured.ts` for LLM-based structured DOM extraction.
+  - Supports five built-in templates: `showtime`, `news_article`, `product`, `search_result`, `generic`.
+  - Single-record and list modes; `scopeSelector` scopes extraction to a DOM subtree; `consensus` mode for higher accuracy on small pages.
+  - Registered in `src/server.ts` alongside existing tools.
+
+- **Extraction Template Registry (`src/ai/extraction-templates.ts`)**
+  - Centralized field definitions for all five templates with `minConfidence` and `criticality` per field.
+  - `resolveTemplate(name, customFields?)` merges base template with per-call overrides.
+  - `detectExtractionTemplate(goal)` auto-detects the appropriate template from goal text.
+
+- **Generic Navigation Guard (`isNavigateAwayDuringExtraction`)**
+  - Added in `src/ai/agent-evidence.ts` to block the LLM from navigating away from a schedule/booking page mid-extraction.
+  - Works for any cinema or venue site (not CGV-specific) by detecting detail-page URL patterns and anchor selectors.
+
+- **Structured Items State (`structuredItems` in `GeneralAgentState`)**
+  - New optional field `structuredItems?: Record<string, any[]>` in `src/ai/general-agent-state.ts` to accumulate `browser_extract_structured` results per template.
+  - `verifySubTaskEvidence` in `agent-evidence.ts` now checks `structuredItems.showtime` first before falling back to text/regex blob matching.
+
+- **Heuristic Filtering for Generic News Content**
+  - Added `isGenericSectionDescription(headline, snippet)` in `src/ai/news-gathering.ts` to detect section/category meta-descriptions and ad/promo content.
+  - Added `GENERIC_SNIPPET_PATTERNS`, `AD_PROMO_PATTERNS`, and `CATEGORY_HEADLINE_PATTERNS` constant arrays.
+  - `filterUsefulItems` now drops items flagged as generic descriptions or promotional content for news goals (with journalist-verb guard to prevent false positives on real reporting).
+  - Extended `isLikelyJunkNewsItem` in `src/ai/run-evaluator.ts` with the same patterns for scoring consistency.
+
+- **CGV Showtime Date Mismatch Detection (`isCgvShowtimeDateMismatch`)**
+  - Added in `src/ai/agent-evidence.ts` to detect when collected showtimes do not match the requested date (today/tomorrow) on cgv.vn.
+  - `getShowtimeGoalStatus` now also calls this check before declaring date evidence satisfied.
+
+- **Schedule Page Readiness Probe (`isShowtimeExtractionReady`)**
+  - Generic, site-agnostic check in `src/ai/agent-evidence.ts` that determines whether the current page has date-filtered showtimes available for in-place extraction.
+  - Checks plan strategy, time patterns in `focusedContent`, and presence of date-tab or booking URL evidence.
+
+- **Overly-Generic Click Target Guard (`isOverlyGenericClickTarget`)**
+  - Added in `src/ai/agent-evidence.ts` with a static list of selectors (`a`, `button`, `.modal`, etc.) that the agent should never use as booking/widget click targets.
+
+### Changed
+
+- **General Agent Client Decomposition (Major Refactor)**
+  - Decomposed `agents/general-agent-client.ts` from ~2,970 to ~1,130 lines (−62%) into dedicated modules:
+    - `src/ai/agent-system-prompt.ts` — `SYSTEM_PROMPT` template.
+    - `src/ai/agent-mcp-call.ts` — shared `callTool` MCP wrapper.
+    - `src/ai/agent-evidence.ts` — evidence and goal-signal helpers.
+    - `src/ai/agent-prompt-builder.ts` — keyword scoring and prompt construction.
+    - `src/ai/agent-recovery.ts` — SERP escape, widget/cinema-text click, stuck-LLM synthesis, news-listing retry.
+    - `src/ai/agent-final-step.ts` — chunked-answer + deep-research shortcuts for the terminal sub-task.
+    - `src/ai/agent-tool-result-handlers.ts` — per-tool `parsed → state` update switch.
+    - `src/ai/agent-post-eval.ts` — post-run evaluation, self-correction retry, run-log write, skill URL learning.
+  - Runnable scripts folder renamed from `examples/` to `agents/`.
+  - MCP client moved to `src/ai/mcp-client.ts`; shared JSON parsing moved to `src/utils/json-parse.ts`.
+
+- **Improved URL Pattern Matching in SkillManager**
+  - `findMatchingPattern` in `src/ai/skill-manager.ts` now performs regex-based segment-level matching instead of substring containment.
+  - Bare-domain patterns are only applied at the site root (`/`), preventing a homepage-learned skill from being applied to deep booking/detail pages.
+  - Tie-breaking by `qualityScore` (descending) when multiple patterns match.
+
+- **CGV Recovery: Prioritize Location Links for Schedule Goals**
+  - `src/ai/agent-recovery.ts` recovery flow now prefers CGV cinema location links when recovering from a schedule-goal SERP page.
+
+- **404 Error Handling in Navigation**
+  - `agents/general-agent-client.ts` navigation handler now detects 404 responses and branches to a SERP fallback rather than treating it as a successful page load.
+
+- **Goal Planner: Location-First Strategy Refinement**
+  - `src/ai/goal-planner.ts` updated to select `location-first` strategy earlier for cinema/schedule goals that specify a venue.
+
+- **CGV Showtime Site ID Mismatch Detection (`isCgvShowtimeMismatch`)**
+  - Checks that collected showtime booking URLs match the site ID of the target cinema (via `cgv_site_<id>` widget facts).
+
+### Fixed
+
+- **False Evidence on Navigation/Interaction Logs**
+  - `buildStrictEvidenceBlob` in `src/ai/agent-evidence.ts` now filters `collectedData` entries that start with `"Navigated to:"`, include `"clicked"`, `"recovery"`, or `"completed"` before building the evidence string, preventing navigation/interaction noise from triggering premature goal satisfaction.
+
+- **Booking Widget Selector Precision**
+  - `getRememberedBookingButtonSelector` now requires both `btn-booking`/`quickbooking` class and matching booking-text (`mua vé`, `buy`, `book`) before returning a remembered selector, preventing generic widget facts from leaking into unrelated sub-tasks.
 
 ### Documentation
 
-- Updated the public docs and test references to use the `agents/` folder path.
+- Updated `README.md` to list `browser_extract_structured` and `browser_get_network_logs` in the MCP Tools section.
+- Updated `ARCHITECTURE.md` to include `browser_extract_structured` in the system diagram and tools list; expanded tool handler table to list all registered tools.
+- Updated doc and test path references from `examples/` to `agents/`.
 
 ## [1.1.3] - 2026-06-30
 
@@ -290,4 +357,4 @@ See [LICENSE](LICENSE) for full terms and commercial licensing options.
 
 ---
 
-**Last Updated**: 2026-06-28
+**Last Updated**: 2026-07-06

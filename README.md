@@ -109,7 +109,9 @@ Note: OLLAMA_MODEL from .env is loaded automatically because src/index.ts import
 - browser_evaluate_js
 - browser_analyze_page (with skill cache + stale-skill auto-refresh)
 - browser_extract_section (token-efficient targeted extraction)
+- browser_extract_structured (LLM-based structured extraction with templates: showtime, news_article, product, search_result, generic)
 - browser_ocr_chunk (visual fallback when selector extraction is weak)
+- browser_get_network_logs
 - ai_orchestrate_workflow
 - **ai_plan_goal** — pre-flight goal planner: sanitize → extract entities → select strategy → decompose into sub-tasks
 

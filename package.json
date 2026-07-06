@@ -1,6 +1,6 @@
 {
   "name": "agent-eyes",
-  "version": "1.1.2",
+  "version": "1.1.4",
   "description": "Give AI agents eyes on the web: an MCP server that wraps Playwright for local browser search, navigation, extraction, and interaction.",
   "main": "dist/index.js",
   "repository": {
